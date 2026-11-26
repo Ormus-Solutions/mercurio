@@ -93,6 +93,12 @@ management come from ConnectBot. Mercurio is maintained by
   machine, a free name), so the tap lands on the session and every later tap
   resolves to it; only a tap that is not SSH or names no account or host falls to
   the URI as before.
+  A tap on a herdr-core agent carries its terminal address (`CORE_ADDRESS`, with
+  `CORE_SPACE` and `CORE_TAB`) beside `HERD_HOSTS`, and no host id: Mercurio opens
+  that terminal's watch view, as an Inbox row does, on the saved SSH host of that
+  machine (the URI's account and port when it names them; a connected one first,
+  then the one used last). It never saves a host for such a tap; with none saved
+  there, the URI opens as before.
 - **Home feed.** Settings can name the URL of a sessions feed: one JSON
   document that lists every workboard with its machine, Herdr session, agents
   and workspaces. The phone reads it while the host list shows and keeps the

@@ -131,21 +131,24 @@ class MainActivity : AppCompatActivity() {
 
         /**
          * The watch view a tapped core notice asks for: its terminal on its host, as an Inbox row opens it.
-         * Null (the host's console opens, as before) when the intent has no address or host, or the address
-         * is not one `hc` gives a terminal: the extras are data, checked before they reach a shell.
+         * A launcher's tap names the machine instead ([EXTRA_HERD_HOSTS]): it cannot know this phone's host row,
+         * so its request has no host id and the saved host is found by those names ([HerdrOpen.coreHost]).
+         * Null (the host's console opens, as before) when the intent has no address, neither a host nor names,
+         * or the address is not one `hc` gives a terminal: the extras are data, checked before they reach a shell.
          */
         internal fun coreWatchFrom(intent: Intent?): CoreWatchRequest? {
             val address = intent?.getStringExtra(EXTRA_CORE_ADDRESS) ?: return null
             if (!CoreNotices.isAddress(address) || !CoreWatch.isSafe(address)) return null
-            val host = intent.getLongExtra(EXTRA_CORE_HOST, -1L).takeIf { it > 0L } ?: return null
+            val host = intent.getLongExtra(EXTRA_CORE_HOST, -1L).takeIf { it > 0L }
+            if (host == null && intent.getStringExtra(EXTRA_HERD_HOSTS).isNullOrBlank()) return null
             // The labels are only shown: capped, so a forged intent cannot fill the screen or a route.
             val target = CoreWatchTarget(address, intent.getStringExtra(EXTRA_CORE_SPACE).orEmpty().take(MAX_LABEL), intent.getStringExtra(EXTRA_CORE_TAB).orEmpty().take(MAX_LABEL))
             return CoreWatchRequest(host, target)
         }
     }
 
-    /** A core terminal to watch on the saved host [hostId]. */
-    internal data class CoreWatchRequest(val hostId: Long, val target: CoreWatchTarget)
+    /** A core terminal to watch on the saved host [hostId]; null for a launcher's tap, which names the machine. */
+    internal data class CoreWatchRequest(val hostId: Long?, val target: CoreWatchTarget)
 
     internal lateinit var appViewModel: AppViewModel
 
@@ -512,10 +515,17 @@ class MainActivity : AppCompatActivity() {
                 // tap at a time, so a second tap finds the first tap's host instead of saving its own.
                 // A core notice's tap: the watch view of its terminal, as the Inbox opens it. When that host is gone
                 // or the watch cannot open, the tap falls through to the host's console below.
-                // It opens only on the host the URI itself names ([CoreWatchOpen]).
+                // A notice's opens only on the host the URI itself names; a launcher's, on the host its names find ([CoreWatchOpen]).
+                // A launcher's core tap finds the saved host by the machine's names; it never saves one, and when the watch
+                // does not open it falls to the URI's console, not to a Herdr console of the TUI's.
                 var bridge = herd?.watch?.let { watch ->
-                    CoreWatchOpen.open(uri, watch, { TransportFactory.findHost(hostRepository, it) }) { id, target -> manager.openCoreWatchForHostId(id, target) }
-                } ?: herd?.hosts?.let { hosts ->
+                    CoreWatchOpen.open(
+                        uri,
+                        watch,
+                        { TransportFactory.findHost(hostRepository, it) },
+                        { HerdrOpen.coreHost(hostRepository.getHosts(), HerdrOpen.names(herd.hosts, uri.host), uri.userInfo, uri.port, manager.connectedHostIds()) },
+                    ) { id, target -> manager.openCoreWatchForHostId(id, target) }
+                } ?: herd?.hosts?.takeIf { herd.watch == null }?.let { hosts ->
                     openTapLock.withLock {
                         val names = HerdrOpen.names(hosts, uri.host)
                         val saved = hostRepository.getHosts()

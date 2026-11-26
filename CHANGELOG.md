@@ -7,6 +7,7 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 The seals of one kintsugi pass, by pull request number. The entries below are upstream ConnectBot's.
 
 ### Added
+- Launcher taps: an intent with a herdr-core terminal's address and the machine's tailnet names (`HERD_HOSTS`), and no host id, opens that terminal's watch view on the saved host of that machine, so a launcher's agent tiles open in Mercurio (#350)
 - Console: one finger across a watched herdr-core terminal opens the next (left) or previous (right) herdr-core terminal in the Inbox order (a Herdr session's agents are not in it), with its place at the start of the title's second line ("3 of 9 · space · host"), a hint (on the console that opens) and a haptic tick; it stops at the ends
 - Console: an Inbox icon key in the compose box row, beside Esc and Tab, on every key page, opens the Inbox in one tap, whichever way the console was opened, also while the top bar is hidden; it shows while the Inbox is on. The Needs you long press now leaves the console off the back stack too
 - Inbox: a herdr-core row names its role (its `ormus.title` label, else its terminal name, else its tab), and a terminal that other terminals name as their parent is marked Orchestrator; the search and Jump find a row by its role or its terminal name, and the search also finds a marked row by the word Orchestrator
@@ -19,6 +20,7 @@ The seals of one kintsugi pass, by pull request number. The entries below are up
 - Spaces: each tab tile shows its name and its agent's state (#294)
 
 ### Changed
+- Notices: a Finished notice makes no sound, and two or more fold into one silent group in the shade; a Needs you keeps its sound and stays one notice per agent. Finished is a new silent channel in Android settings, and the old sounding one is removed (#351)
 - Console: no pill around the key row; the keys sit on the bar, each in its own box, and the compose box keeps its own group
 - The Inbox and Spaces log in in the background only to Herdr machines (a saved host that starts Herdr at login, or a machine where a console found Herdr), not to every saved host (#305)
 

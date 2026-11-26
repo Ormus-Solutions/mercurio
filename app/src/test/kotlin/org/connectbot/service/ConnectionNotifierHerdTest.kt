@@ -77,22 +77,83 @@ class ConnectionNotifierHerdTest {
     }
 
     @Test
-    fun finished_onItsOwnDefaultChannel_andClearsNeedsYou() {
+    fun finished_onItsOwnSilentChannel_andClearsNeedsYou() {
         val notifier = ConnectionNotifier()
         notifier.showHerdNotification(service, host, Notice.NeedsYou(agent, "~Demo", "1"))
         notifier.showHerdNotification(service, host, Notice.Finished(agent.copy(agentStatus = HerdrAgentStatus.DONE), "~Demo", "1"))
 
         val posted = shadowOf(manager).allNotifications.single()
-        assertEquals("logos_agent_finished_channel", posted.channelId)
+        // Ormus, 2026-11-26: "I get a ton of notifications for sessions being done". A channel's importance
+        // cannot change once it exists, so the silent Finished is a new channel id.
+        assertEquals("logos_agent_finished_quiet_channel", posted.channelId)
         assertEquals(
-            NotificationManager.IMPORTANCE_DEFAULT,
-            manager.getNotificationChannel("logos_agent_finished_channel").importance,
+            NotificationManager.IMPORTANCE_LOW,
+            manager.getNotificationChannel("logos_agent_finished_quiet_channel").importance,
         )
         assertEquals("claude finished on Sun", posted.extras.getCharSequence("android.title").toString())
         assertEquals(
             UsageActions.NOTIFY_FINISHED_OPEN,
             shadowOf(posted.contentIntent).savedIntent.getStringExtra(MainActivity.EXTRA_HERD_NOTICE),
         )
+    }
+
+    @Test
+    fun finished_retiresTheOldSoundingChannel_andNeedsYouKeepsItsSound() {
+        // A phone that ran the build before this one has the old Finished channel, at its default (sound).
+        manager.createNotificationChannel(android.app.NotificationChannel("logos_agent_finished_channel", "Agent finished", NotificationManager.IMPORTANCE_DEFAULT))
+        val notifier = ConnectionNotifier()
+        notifier.showHerdNotification(service, host, Notice.Finished(agent.copy(agentStatus = HerdrAgentStatus.DONE), "~Demo", "1"))
+        notifier.showHerdNotification(service, host, Notice.NeedsYou(agent.copy(paneId = "w1:p2"), "~Demo", "2"))
+
+        assertEquals(null, manager.getNotificationChannel("logos_agent_finished_channel"))
+        assertEquals(NotificationManager.IMPORTANCE_HIGH, manager.getNotificationChannel("logos_agent_channel").importance)
+        val needsYou = shadowOf(manager).allNotifications.single { it.channelId == "logos_agent_channel" }
+        // A "Needs you" stays its own notice, outside the Finished group.
+        assertEquals(null, needsYou.group)
+    }
+
+    @Test
+    fun oneFinished_standsAlone_withNoSummary() {
+        ConnectionNotifier().showHerdNotification(service, host, Notice.Finished(agent.copy(agentStatus = HerdrAgentStatus.DONE), "~Demo", "1"))
+
+        val posted = shadowOf(manager).allNotifications.single()
+        assertEquals(0, posted.flags and android.app.Notification.FLAG_GROUP_SUMMARY)
+    }
+
+    @Test
+    fun finishedOnSeveralPanes_groupUnderOneSilentSummary_thatCountsEachPaneOnce() {
+        val notifier = ConnectionNotifier()
+        val done = agent.copy(agentStatus = HerdrAgentStatus.DONE)
+        notifier.showHerdNotification(service, host, Notice.Finished(done, "~Demo", "1"))
+        notifier.showHerdNotification(service, host, Notice.Finished(done.copy(paneId = "w1:p2"), "~Demo", "2"))
+        // The same pane finishing again replaces its notice: it is still two agents.
+        notifier.showHerdNotification(service, host, Notice.Finished(done.copy(paneId = "w1:p2"), "~Demo", "2"))
+
+        val posted = shadowOf(manager).allNotifications
+        val summary = posted.single { it.flags and android.app.Notification.FLAG_GROUP_SUMMARY != 0 }
+        val children = posted - summary
+        assertEquals(2, children.size)
+        assertEquals("logos_agent_finished_quiet_channel", summary.channelId)
+        assertTrue(summary.group != null)
+        children.forEach { assertEquals(summary.group, it.group) }
+        assertEquals("2 agents finished", summary.extras.getCharSequence("android.title").toString())
+        // The summary itself never alerts, and its tap is logged as a Finished open.
+        assertEquals(android.app.Notification.GROUP_ALERT_CHILDREN, summary.groupAlertBehavior)
+        assertEquals(UsageActions.NOTIFY_FINISHED_OPEN, shadowOf(summary.contentIntent).savedIntent.getStringExtra(MainActivity.EXTRA_HERD_NOTICE))
+    }
+
+    @Test
+    fun finishedOnAnotherMachine_joinsTheSameGroup() {
+        val notifier = ConnectionNotifier()
+        val done = agent.copy(agentStatus = HerdrAgentStatus.DONE)
+        val other = Host(id = 8, nickname = "Moon", hostname = "100.100.1.2", postLogin = "herdr")
+        notifier.showHerdNotification(service, host, Notice.Finished(done, "~Demo", "1"))
+        notifier.showHerdNotification(service, other, Notice.Finished(done, "~Demo", "1"))
+
+        val posted = shadowOf(manager).allNotifications
+        val summary = posted.single { it.flags and android.app.Notification.FLAG_GROUP_SUMMARY != 0 }
+        assertEquals(3, posted.size)
+        assertEquals("2 agents finished", summary.extras.getCharSequence("android.title").toString())
     }
 
     @Test

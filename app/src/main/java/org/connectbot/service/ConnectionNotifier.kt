@@ -77,11 +77,11 @@ class ConnectionNotifier @Inject constructor() {
     @RequiresApi(Build.VERSION_CODES.O)
     private fun createNotificationChannel(context: Context, id: String) {
         // "Needs you" keeps the original agent channel id so existing settings carry over;
-        // "Finished" is its own, quieter channel so each can be tuned in Android settings.
-        val importance = if (id == AGENT_CHANNEL) {
-            NotificationManager.IMPORTANCE_HIGH
-        } else {
-            NotificationManager.IMPORTANCE_DEFAULT
+        // "Finished" is its own, silent channel so each can be tuned in Android settings.
+        val importance = when (id) {
+            AGENT_CHANNEL -> NotificationManager.IMPORTANCE_HIGH
+            FINISHED_CHANNEL -> NotificationManager.IMPORTANCE_LOW
+            else -> NotificationManager.IMPORTANCE_DEFAULT
         }
         val name = when (id) {
             AGENT_CHANNEL -> context.getString(R.string.notification_agent_channel)
@@ -89,8 +89,18 @@ class ConnectionNotifier @Inject constructor() {
             else -> context.getString(R.string.app_name)
         }
         val nc = NotificationChannel(id, name, importance)
-        getNotificationManager(context).createNotificationChannel(nc)
+        val manager = getNotificationManager(context)
+        manager.createNotificationChannel(nc)
+        // A channel's importance cannot change once it exists: the sounding Finished channel of the builds
+        // before this one goes, so Android settings show one Finished channel, the silent one. Once per process.
+        if (id == FINISHED_CHANNEL && !oldFinishedChannelGone) {
+            manager.deleteNotificationChannel(OLD_FINISHED_CHANNEL)
+            oldFinishedChannelGone = true
+        }
     }
+
+    @Volatile
+    private var oldFinishedChannelGone = false
 
     private fun newAgentNotification(
         context: Context,
@@ -185,6 +195,8 @@ class ConnectionNotifier @Inject constructor() {
             .setAutoCancel(true)
             // An update of a notice already showing (the pane's end read after a push) makes no second sound.
             .setOnlyAlertOnce(quiet)
+        // Every Finished shares one group, so many finished agents fold into one line in the shade.
+        if (!needsYou) builder.setGroup(FINISHED_GROUP)
 
         // The time shown is when the agent blocked, so the shade says how long it has waited; never ahead of
         // the phone's clock (a push carries the host's). With no block time it is now, as the builder sets it.
@@ -215,7 +227,34 @@ class ConnectionNotifier @Inject constructor() {
             manager.cancel(it, HERD_FINISHED_NOTIFICATION)
         }
         manager.notify(tag, if (needsYou) HERD_NEEDS_YOU_NOTIFICATION else HERD_FINISHED_NOTIFICATION, builder.build())
+        if (!needsYou) showFinishedSummary(context, manager, tag)
         return shownAt
+    }
+
+    /**
+     * The summary over the Finished group, once two or more agents have finished. Counted from the notices
+     * showing, plus [tag] itself: a device adds a posted notice to its shown list a little later.
+     */
+    private fun showFinishedSummary(context: Context, manager: NotificationManager, tag: String) {
+        val count = manager.activeNotifications.count { it.id == HERD_FINISHED_NOTIFICATION && it.tag != tag } + 1
+        if (count < 2) return
+        val title = context.resources.getQuantityString(R.plurals.notification_herd_finished_count, count, count)
+        val open = PendingIntent.getActivity(
+            context,
+            HERD_FINISHED_SUMMARY_NOTIFICATION,
+            Intent(context, MainActivity::class.java).putExtra(MainActivity.EXTRA_HERD_NOTICE, UsageActions.NOTIFY_FINISHED_OPEN),
+            pendingIntentFlags,
+        )
+        val builder = newNotificationBuilder(context, FINISHED_CHANNEL)
+            .setContentTitle(title)
+            .setContentIntent(open)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setGroup(FINISHED_GROUP)
+            .setGroupSummary(true)
+            .setSilent(true)
+            .setAutoCancel(true)
+        manager.notify(FINISHED_SUMMARY_TAG, HERD_FINISHED_SUMMARY_NOTIFICATION, builder.build())
     }
 
     /**
@@ -420,11 +459,17 @@ class ConnectionNotifier @Inject constructor() {
         private const val ONLINE_DISCONNECT_NOTIFICATION = 3
         private const val NOTIFICATION_CHANNEL = "my_connectbot_channel"
         private const val AGENT_CHANNEL = "logos_agent_channel"
-        private const val FINISHED_CHANNEL = "logos_agent_finished_channel"
+        private const val FINISHED_CHANNEL = "logos_agent_finished_quiet_channel"
+
+        /** The Finished channel of the builds before the silent one: it sounded, and is deleted. */
+        private const val OLD_FINISHED_CHANNEL = "logos_agent_finished_channel"
+        private const val FINISHED_GROUP = "solutions.ormus.logos.group.FINISHED"
+        private const val FINISHED_SUMMARY_TAG = "herd:finished-summary"
 
         // Herdr notices are tagged per host and pane; these ids tell the kinds apart.
         internal const val HERD_NEEDS_YOU_NOTIFICATION = 20
         internal const val HERD_FINISHED_NOTIFICATION = 21
+        internal const val HERD_FINISHED_SUMMARY_NOTIFICATION = 22
 
         // Approve and Deny on a "Needs you", handled by TerminalManager.onStartCommand.
         const val ACTION_HERD_ANSWER = "solutions.ormus.logos.action.HERD_ANSWER"

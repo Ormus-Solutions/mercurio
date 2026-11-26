@@ -31,7 +31,8 @@ object HerdrOpen {
     /**
      * Extra beside `EXTRA_HERD_SESSION`: how the agent's machine is named on the tailnet, as
      * `name,dns,ip` (any order, any of them), one of which a saved host's hostname carries.
-     * Only an intent that carries it goes through [resolve]: a Herdr notification's does not.
+     * Only an intent that carries it goes through [resolve], or [coreHost] for a herdr-core terminal's tap:
+     * a Herdr notification's does not.
      */
     const val EXTRA_HERD_HOSTS = "solutions.ormus.logos.extra.HERD_HOSTS"
 
@@ -98,6 +99,23 @@ object HerdrOpen {
         val plain = there.filter { HerdrWorkspacePicker.offers(it.postLogin) && attached(it.postLogin) == HerdrCommands.DEFAULT_SESSION }
             .maxWithOrNull(order) ?: return null
         return Target(plain, HerdrConsole(session))
+    }
+
+    /**
+     * The saved host to watch a herdr-core terminal on, for a launcher's tap that names the machine ([names]) and
+     * not this phone's host row: an SSH host there, whatever its post-login runs (`hc` needs none), with the URI's
+     * [user] when it names one and its [port] when it is above 0. Among several, one with a connection up
+     * ([connected]) first, then the one connected last. Null when none is saved (a core tap never saves a host), and
+     * when the tap names no account and two accounts are saved there: a terminal address is per account.
+     */
+    fun coreHost(hosts: List<Host>, names: Set<String>, user: String? = null, port: Int = 0, connected: Set<Long> = emptySet()): Host? {
+        if (names.isEmpty()) return null
+        val there = hosts.filter {
+            it.protocol == "ssh" && canon(it.hostname) in names &&
+                (user.isNullOrBlank() || it.username == user) && (port <= 0 || it.port == port)
+        }
+        if (user.isNullOrBlank() && there.map { it.username }.distinct().size > 1) return null
+        return there.maxWithOrNull(compareBy({ it.id in connected }, { it.lastConnect }))
     }
 
     /**

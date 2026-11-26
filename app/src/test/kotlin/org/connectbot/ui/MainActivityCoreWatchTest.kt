@@ -44,7 +44,7 @@ class MainActivityCoreWatchTest {
         assertEquals(CoreWatchTarget("box/t7", "alpha", "ONE"), request.target)
         assertEquals(
             "console/7?watch=box%2Ft7&watchSpace=alpha&watchTab=ONE",
-            NavDestinations.console(request.hostId, watch = request.target),
+            NavDestinations.console(request.hostId!!, watch = request.target),
         )
     }
 
@@ -69,5 +69,25 @@ class MainActivityCoreWatchTest {
         assertNull(MainActivity.coreWatchFrom(tap(null)))
         assertNull(MainActivity.coreWatchFrom(tap("t1", host = null)))
         assertNull(MainActivity.coreWatchFrom(null))
+    }
+
+    @Test
+    fun aLaunchersTap_namesTheMachine_notThePhonesHostRow() {
+        // Ormus, 2026-11-26: one app opens the agents, Mercurio. The launcher knows the machine's tailnet names,
+        // never this phone's host row, and sends every extra as a String.
+        val intent = Intent().apply {
+            putExtra(MainActivity.EXTRA_CORE_ADDRESS, "t15")
+            putExtra(MainActivity.EXTRA_CORE_HOST, "7")
+            putExtra(MainActivity.EXTRA_HERD_HOSTS, "box,box.tail.ts.net,100.64.0.9")
+            putExtra(MainActivity.EXTRA_CORE_SPACE, "alpha")
+            putExtra(MainActivity.EXTRA_CORE_TAB, "ONE")
+        }
+
+        val request = MainActivity.coreWatchFrom(intent)!!
+        assertNull(request.hostId)
+        assertEquals(CoreWatchTarget("t15", "alpha", "ONE"), request.target)
+        // The address is checked the same way: the extras are data.
+        assertNull(MainActivity.coreWatchFrom(Intent(intent).putExtra(MainActivity.EXTRA_CORE_ADDRESS, "t1; rm -rf ~")))
+        assertNull(MainActivity.coreWatchFrom(Intent(intent).putExtra(MainActivity.EXTRA_HERD_HOSTS, " ").also { it.removeExtra(MainActivity.EXTRA_CORE_HOST) }))
     }
 }
