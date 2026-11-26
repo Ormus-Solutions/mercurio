@@ -24,7 +24,8 @@ import solutions.ormus.logos.herd.HerdrCommands
 
 /**
  * What an Approve or Deny tap on a "Needs you" notification carries: which pane, which answer, and
- * the marks of the prompt the notice showed, so the answer can refuse a prompt it did not show.
+ * the marks of the prompt the notice showed, so the answer can refuse a prompt it did not show. An option
+ * button carries [option] (the option's number) and [menu] (the hash of the menu the notice showed) instead of [answer].
  *
  * [seq] is the Herdr `state_change_seq` of a plain Herdr agent raised from a snapshot; [prompt] is the hash
  * of the prompt the notice showed ([CoreNotices.fingerprint]); [turn] is a core agent's turn. A mark the
@@ -35,12 +36,14 @@ data class HerdAnswerRequest(
     val paneId: String,
     val session: String,
     val agentKind: String?,
-    val answer: HerdAnswer,
+    val answer: HerdAnswer?,
     val turn: Int?,
     val prompt: Int?,
     val seq: Long?,
     val tag: String?,
     val hostName: String?,
+    val option: String? = null,
+    val menu: Int? = null,
 ) {
     val isCore: Boolean get() = CoreNotices.isCore(session)
 
@@ -48,10 +51,12 @@ data class HerdAnswerRequest(
     val unchecked: Boolean get() = !isCore && seq == null && prompt == null
 
     companion object {
-        /** The request in [intent], or null when it names no pane or no known answer. */
+        /** The request in [intent], or null when it names no pane, or neither a known answer nor an option number. */
         fun from(intent: Intent): HerdAnswerRequest? {
             val paneId = intent.getStringExtra(ConnectionNotifier.EXTRA_HERD_PANE) ?: return null
-            val answer = HerdAnswer.entries.firstOrNull { it.name == intent.getStringExtra(ConnectionNotifier.EXTRA_HERD_ANSWER) } ?: return null
+            val answer = HerdAnswer.entries.firstOrNull { it.name == intent.getStringExtra(ConnectionNotifier.EXTRA_HERD_ANSWER) }
+            val option = intent.getStringExtra(ConnectionNotifier.EXTRA_HERD_OPTION)?.takeIf { OPTION.matches(it) }
+            if ((answer == null) == (option == null)) return null
             return HerdAnswerRequest(
                 hostId = intent.getLongExtra(ConnectionNotifier.EXTRA_HERD_HOST, 0L),
                 paneId = paneId,
@@ -63,7 +68,11 @@ data class HerdAnswerRequest(
                 seq = if (intent.hasExtra(ConnectionNotifier.EXTRA_HERD_SEQ)) intent.getLongExtra(ConnectionNotifier.EXTRA_HERD_SEQ, 0L) else null,
                 tag = intent.getStringExtra(ConnectionNotifier.EXTRA_HERD_TAG),
                 hostName = intent.getStringExtra(ConnectionNotifier.EXTRA_HERD_HOST_NAME),
+                option = option,
+                menu = if (intent.hasExtra(ConnectionNotifier.EXTRA_HERD_MENU)) intent.getIntExtra(ConnectionNotifier.EXTRA_HERD_MENU, 0) else null,
             )
         }
+
+        private val OPTION = Regex("[1-9]")
     }
 }

@@ -242,7 +242,9 @@ management come from ConnectBot. Mercurio is maintained by
   build carries no mark of its prompt, so its answer sends nothing and says
   "Open Mercurio to answer." A notification raised by a push gets its buttons
   when its pane read comes in. Other agents get the
-  notification without the buttons.
+  notification without the buttons. A herdr-core Claude agent's menu gets one
+  button per option (up to three: "1. Yes", "2. Yes, and always allow ...",
+  "3. No, ..."), each held to that exact menu.
 - **Push.** While Android has the app frozen, a watcher on the host can wake
   it through [UnifiedPush][unifiedpush] and an [ntfy][ntfy] server you run.
   See [docs/PUSH.md](docs/PUSH.md).

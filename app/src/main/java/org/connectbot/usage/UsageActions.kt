@@ -397,6 +397,9 @@ object UsageActions {
     const val NOTIFY_FINISHED_OPEN = "notify:finished-open"
     const val NOTIFY_APPROVE = "notify:approve"
     const val NOTIFY_DENY = "notify:deny"
+
+    // An option button on a core agent's "Needs you" (after the unlock).
+    const val NOTIFY_OPTION = "notify:option"
     const val NOTIFY_ANSWER_CONNECT = "notify:answer-connect"
 
     // A host URI intent (a launcher's widget) that asked for the agent chat or the Agents
@@ -526,7 +529,7 @@ object UsageActions {
         HERDR_SHEET_KEY_REMOVE, HERDR_SHEET_RESTORE,
         HERDR_PICKER_SHOW, HERDR_PICKER_PICK, HERDR_PICKER_ATTACH, HERDR_PICKER_DISMISS, HERDR_PICKER_ALSO_OPEN,
         HERDR_CONSOLES_ON_CONNECT,
-        NOTIFY_NEEDS_YOU_OPEN, NOTIFY_FINISHED_OPEN, NOTIFY_APPROVE, NOTIFY_DENY, NOTIFY_ANSWER_CONNECT,
+        NOTIFY_NEEDS_YOU_OPEN, NOTIFY_FINISHED_OPEN, NOTIFY_APPROVE, NOTIFY_DENY, NOTIFY_OPTION, NOTIFY_ANSWER_CONNECT,
         LAUNCH_CHAT, LAUNCH_BOARD,
         PALETTE_OPEN, PALETTE_RUN,
         SLASH_SEND, SLASH_INSERT, SLASH_AGENT, SLASH_REFRESH,

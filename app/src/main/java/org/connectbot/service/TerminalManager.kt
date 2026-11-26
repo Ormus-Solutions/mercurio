@@ -946,7 +946,13 @@ class TerminalManager :
      */
     private fun answerHerd(intent: Intent) {
         val request = HerdAnswerRequest.from(intent) ?: return
-        usageTracker.log(if (request.answer == HerdAnswer.APPROVE) UsageActions.NOTIFY_APPROVE else UsageActions.NOTIFY_DENY)
+        usageTracker.log(
+            when {
+                request.option != null -> UsageActions.NOTIFY_OPTION
+                request.answer == HerdAnswer.APPROVE -> UsageActions.NOTIFY_APPROVE
+                else -> UsageActions.NOTIFY_DENY
+            },
+        )
         val bridge = synchronized(_bridges) { _bridges.firstOrNull { it.host.id == request.hostId && it.herd != null && !it.isDisconnected } }
         scope.launch {
             try {
@@ -970,11 +976,20 @@ class TerminalManager :
         }
     }
 
-    /** Answer through [herd]: a core agent by its turn and prompt, a plain Herdr one by its `state_change_seq` or its prompt. */
-    private suspend fun answerOn(herd: HerdSession, request: HerdAnswerRequest): HerdAnswerOutcome = if (request.isCore) {
-        herd.answerCore(request.paneId, request.answer, request.turn, request.prompt)
-    } else {
-        herd.answerShown(request.paneId, request.answer.key, request.session, request.seq, request.prompt)
+    /**
+     * Answer through [herd]: a core agent by its turn and prompt (an option button by its turn and menu), a plain
+     * Herdr one by its `state_change_seq` or its prompt. Option buttons are a core notice's only.
+     */
+    private suspend fun answerOn(herd: HerdSession, request: HerdAnswerRequest): HerdAnswerOutcome {
+        request.option?.let { option ->
+            return if (request.isCore) herd.answerCoreOption(request.paneId, option, request.turn, request.menu) else HerdAnswerOutcome.Unproven
+        }
+        val answer = request.answer ?: return HerdAnswerOutcome.Unproven
+        return if (request.isCore) {
+            herd.answerCore(request.paneId, answer, request.turn, request.prompt)
+        } else {
+            herd.answerShown(request.paneId, answer.key, request.session, request.seq, request.prompt)
+        }
     }
 
     /** The keys [host] logs in with without a prompt, once the startup keys are loaded. */

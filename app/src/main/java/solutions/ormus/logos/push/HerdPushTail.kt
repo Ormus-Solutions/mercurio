@@ -121,7 +121,7 @@ class HerdPushTail internal constructor(
                     core -> CoreNotices.screenOf(out.stdout)
                     else -> out.stdout
                 }
-                whole?.let { screen -> HerdApproval.tail(screen)?.let { tail -> Read.Text(tail, CoreNotices.fingerprint(screen)) } }
+                whole?.let { screen -> HerdApproval.noticeTail(screen)?.let { tail -> Read.Text(tail, CoreNotices.fingerprint(screen)) } }
             }
         }
         return text ?: Read.Missed

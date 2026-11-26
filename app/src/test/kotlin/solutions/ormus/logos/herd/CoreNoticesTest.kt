@@ -212,7 +212,7 @@ class CoreNoticesTest {
     }
 
     // A scripted herdr-core host with one terminal, t1.
-    private class Core(var state: String, var kind: String? = null, var turn: Int = 4) {
+    private class Core(var state: String, var kind: String? = null, var turn: Int = 4, var screen: String = "Run it?\n❯ 1. Yes\n2. No") {
         val ran = mutableListOf<String>()
 
         fun run(command: String): CommandOutput? {
@@ -228,7 +228,7 @@ class CoreNoticesTest {
                 )
 
                 "hc get" in command -> CommandOutput(
-                    """{"address":"t1","state":"live","status":{"app":"claude-code","state":"$state"$kindJson},"turn":$turn,"screen":"Run it?\n❯ 1. Yes\n2. No"}""",
+                    """{"address":"t1","state":"live","status":{"app":"claude-code","state":"$state"$kindJson},"turn":$turn,"screen":${kotlinx.serialization.json.JsonPrimitive(screen)}}""",
                     "",
                     0,
                 )
@@ -455,5 +455,94 @@ class CoreNoticesTest {
         val b = a.copy(nickname = "n2")
         val picked = HerdNoticeRoute.poster(listOf(a, b), b, CoreNotices.SESSION, { it }, { "default" }, { true }, { false })
         assertEquals(a, picked)
+    }
+
+    // One button per option on a core Needs you (Ormus, 2026-11-26: "Needs you: full question"; the options 1, 2, 3,
+    // not only yes or no), each held to the exact menu the notice showed.
+
+    private val menu = "Bash command\n\n  touch a.txt\n\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to scratch/\n  3. No, and tell Claude what to do differently (esc)\n\nEsc to cancel"
+    private val question = AgentState.NeedsYou(NeedsYouKind.QUESTION)
+
+    private fun info(a: Agent) = CoreNotices.snapshot(listOf(a)).agents.single()
+
+    @Test
+    fun `option picks show for a menu of a claude agent with a turn, up to three, never free text`() {
+        val ask = HerdApproval.ask(menu)!!
+        assertEquals(listOf("1. Yes", "2. Yes, and always allow access to scratch/", "3. No, and tell Claude what to do differently (esc)"), CoreNotices.optionPicks(info(agent(state = permission)), ask))
+        val picks = HerdApproval.ask("Which store?\n❯ 1. Files\n  2. Database\n  3. Type something.\n  4. Chat about this")!!
+        assertEquals(listOf("1. Files", "2. Database"), CoreNotices.optionPicks(info(agent(state = question)), picks))
+        // Four answers do not fit a notice's three buttons.
+        assertNull(CoreNotices.optionPicks(info(agent(state = question)), HerdApproval.ask("Pick?\n❯ 1. A\n  2. B\n  3. C\n  4. D")!!))
+        // A number toggles a box in a multi-select, and moves on in a set of questions: no buttons.
+        assertNull(CoreNotices.optionPicks(info(agent(state = question)), HerdApproval.ask("Which ones?\n❯ 1. [ ] Files\n  2. [ ] Database")!!))
+        assertNull(CoreNotices.optionPicks(info(agent(state = question)), HerdApproval.ask("←  ☐ Store  ☐ Size  ✔ Submit  →\n\nWhich store?\n❯ 1. Files\n  2. Database")!!))
+        // Not proven there, or nothing to hold the answer to.
+        assertNull(CoreNotices.optionPicks(info(agent(state = permission, kind = "codex")), ask))
+        assertNull(CoreNotices.optionPicks(info(agent(state = AgentState.NeedsYou(NeedsYouKind.AUTH))), ask))
+        assertNull(CoreNotices.optionPicks(info(agent(state = permission, turn = null)), ask))
+        assertNull(CoreNotices.optionPicks(info(agent(state = AgentState.Working)), ask))
+    }
+
+    @Test
+    fun `an option pick goes only while the turn and the menu hold`() {
+        val mark = HerdApproval.noticeTail(menu)!!.hashCode()
+        val blocked = agent(state = permission, turn = 4)
+        assertNull(CoreNotices.guardOption(blocked, turn = 4, screen = menu, mark = mark, option = "2"))
+        assertNull(CoreNotices.guardOption(agent(state = question, turn = 4), turn = 4, screen = menu, mark = mark, option = "3"))
+        assertEquals(HerdAnswerOutcome.PromptChanged, CoreNotices.guardOption(agent(state = permission, turn = 5), turn = 4, screen = menu, mark = mark, option = "2"))
+        assertEquals(HerdAnswerOutcome.PromptChanged, CoreNotices.guardOption(blocked, turn = 4, screen = menu.replace("touch a.txt", "rm -rf a"), mark = mark, option = "2"))
+        assertEquals(HerdAnswerOutcome.PromptChanged, CoreNotices.guardOption(blocked, turn = 4, screen = null, mark = mark, option = "2"))
+        assertEquals(HerdAnswerOutcome.PromptChanged, CoreNotices.guardOption(blocked, turn = 4, screen = menu, mark = mark, option = "4"))
+        assertEquals(HerdAnswerOutcome.Unproven, CoreNotices.guardOption(blocked, turn = 4, screen = menu, mark = null, option = "2"))
+        assertEquals(HerdAnswerOutcome.NotBlocked, CoreNotices.guardOption(agent(state = AgentState.Working), turn = 4, screen = menu, mark = mark, option = "2"))
+        assertEquals(HerdAnswerOutcome.NotBlocked, CoreNotices.guardOption(agent(state = permission, kind = "codex"), turn = 4, screen = menu, mark = mark, option = "2"))
+        assertEquals(HerdAnswerOutcome.NotBlocked, CoreNotices.guardOption(null, turn = 4, screen = menu, mark = mark, option = "2"))
+    }
+
+    @Test
+    fun `the option key is its number alone, through the login shell`() {
+        assertEquals("bash -lc 'hc keys t7 3'", CoreNotices.optionKeysCommand("t7", "3"))
+        listOf("0", "10", "a", "enter", "1 2", "").forEach { bad ->
+            assertTrue(runCatching { CoreNotices.optionKeysCommand("t7", bad) }.isFailure, bad)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `answerCoreOption sends the option's number while the menu holds, and nothing when it moved`() = runTest {
+        val core = Core("blocked", kind = "permission", turn = 4, screen = menu)
+        val s = session(core, enabled = true)
+        val mark = HerdApproval.noticeTail(menu)!!.hashCode()
+        assertEquals(HerdAnswerOutcome.Sent, s.answerCoreOption("t1", "2", turn = 4, mark = mark))
+        assertTrue(core.ran.contains("bash -lc 'hc keys t1 2'"), core.ran.toString())
+        assertEquals("bash -lc 'hc get t1 --json'", core.ran.first())
+        core.ran.clear()
+        core.screen = menu.replace("touch a.txt", "rm -rf a")
+        assertEquals(HerdAnswerOutcome.PromptChanged, s.answerCoreOption("t1", "2", turn = 4, mark = mark))
+        assertTrue(core.ran.none { "hc keys" in it }, core.ran.toString())
+        assertTrue(s.answerCoreOption("--help", "2", turn = 4, mark = mark) is HerdAnswerOutcome.Failed)
+    }
+
+    @Test
+    fun `a set of questions whose tab bar the notice text left out is still refused when the button is pressed`() {
+        // Long described options fill the notice's room, so the tab bar above the question is not in its text.
+        val screen = "←  ☐ Store  ☐ Size  ✔ Submit  →\n\nWhich store?\n" +
+            (1..3).joinToString("\n") { n -> (if (n == 1) "❯ " else "  ") + "$n. Option $n\n     a$n\n     b$n\n     c$n" } +
+            "\n\nEnter to select · Esc to cancel"
+        val mark = HerdApproval.noticeTail(screen)!!.hashCode()
+        assertFalse(HerdApproval.noticeTail(screen)!!.contains("Submit"))
+        assertEquals(HerdAnswerOutcome.Unproven, CoreNotices.guardOption(agent(state = question), turn = 4, screen = screen, mark = mark, option = "1"))
+    }
+
+    @Test
+    fun `free text gets no button, its number sends nothing, and a cursor on it means no buttons`() {
+        val plan = HerdApproval.ask("Would you like to proceed?\n❯ 1. Yes, and use auto mode\n  2. Yes, manually approve edits\n  3. Tell Claude what to change")!!
+        assertEquals(listOf("1. Yes, and use auto mode", "2. Yes, manually approve edits"), CoreNotices.optionPicks(info(agent(state = permission)), plan))
+        val onFree = HerdApproval.ask("Which store?\n  1. Files\n  2. Database\n❯ 3. Type something.")!!
+        assertNull(CoreNotices.optionPicks(info(agent(state = question)), onFree))
+        val screen = "Which store?\n❯ 1. Files\n  2. Database\n  3. Type something."
+        val mark = HerdApproval.noticeTail(screen)!!.hashCode()
+        assertEquals(HerdAnswerOutcome.PromptChanged, CoreNotices.guardOption(agent(state = question), turn = 4, screen = screen, mark = mark, option = "3"))
+        assertNull(CoreNotices.guardOption(agent(state = question), turn = 4, screen = screen, mark = mark, option = "2"))
     }
 }

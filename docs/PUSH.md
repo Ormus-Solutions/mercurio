@@ -57,6 +57,14 @@ and the answer reads the host again and is refused (nothing sent) when the mark 
   still opens the app.
 - A herdr-core notice carries the agent's turn and the prompt hash; the answer is refused when either
   changed. With no prompt hash it offers no buttons.
+- A herdr-core notice whose screen ends on a menu of a Claude agent (a permission or a question) gets one
+  button per option instead, at most three ("1. Yes", "2. Yes, and always allow ...", "3. No, ..."), when
+  they add a choice: a plain two-way yes or no keeps Approve and Deny. A free-text option ("Type
+  something.", "Chat about this") gets no button; a multi-select, a set of questions or more than three
+  picks gets none. A button presses the option's number (`hc keys <address> <n>`; inferred from the TUI
+  path, where the number was measured) and is held to the agent's turn and to the hash of the notice's
+  text: the answer reads the terminal again, makes the same text from its screen, and sends nothing when
+  either differs or the number is no longer an option.
 - A notice raised by a build before these marks existed carries none. Its answer sends nothing and says
   "Open Mercurio to answer."
 - The Inbox chat's Approve and Deny are held to the `state_change_seq` the chat last read for that

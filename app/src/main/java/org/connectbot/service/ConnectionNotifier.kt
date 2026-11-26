@@ -155,7 +155,8 @@ class ConnectionNotifier @Inject constructor() {
      * focused on the agent ([MainActivity.EXTRA_HERD_PANE]); a core terminal's opens its watch
      * view ([MainActivity.EXTRA_CORE_ADDRESS]).
      *
-     * A "Needs you" shows the end of the pane when expanded, and, for agent kinds
+     * A "Needs you" says its question collapsed (the place in the header) and, expanded, the question and every
+     * option of its menu ([HerdApproval.noticeTail]), else the end of the pane; and, for agent kinds
      * where it was proven ([HerdApproval]), Approve (Enter) and Deny (Esc). Both
      * ask for the unlock first: they type into a session on the host.
      *
@@ -181,12 +182,16 @@ class ConnectionNotifier @Inject constructor() {
         }
         val text = listOfNotNull(place, agent.title()).joinToString(" · ")
         val tail = (notice as? HerdAttention.Notice.NeedsYou)?.paneTail
+        // What is needed: a numbered prompt's question collapsed, and expanded every option without the footer.
+        val ask = tail?.let(HerdApproval::ask)
         val usageId = if (needsYou) UsageActions.NOTIFY_NEEDS_YOU_OPEN else UsageActions.NOTIFY_FINISHED_OPEN
 
         val builder = newNotificationBuilder(context, if (needsYou) AGENT_CHANNEL else FINISHED_CHANNEL)
             .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(listOfNotNull(text.ifEmpty { null }, tail).joinToString("\n\n")))
+            .setContentText(ask?.question ?: text)
+            // With the question as the text, the header still says which agent asks.
+            .setSubText(text.takeIf { ask?.question != null && it.isNotEmpty() })
+            .setStyle(NotificationCompat.BigTextStyle().bigText(listOfNotNull(text.ifEmpty { null }, ask?.shown ?: tail).joinToString("\n\n")))
             .setContentIntent(openPaneIntent(context, host, notice.session, agent.paneId, usageId, "$tag:$needsYou", watchCore = true, space = notice.workspaceLabel, tab = notice.tabLabel))
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(if (needsYou) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
@@ -212,7 +217,15 @@ class ConnectionNotifier @Inject constructor() {
         // agent's state_change_seq (a snapshot's notice) is a second check beside it.
         val seq = (notice as? HerdAttention.Notice.NeedsYou)?.seq?.takeIf { agent.core == null }
         val prompt = (notice as? HerdAttention.Notice.NeedsYou)?.prompt
-        if (needsYou && prompt != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && HerdApproval.offersAnswers(agent)) {
+        // A core agent's menu gets one button per option instead (at most three), each held to its turn and to the
+        // hash of the text this notice shows, which the answer reads again from the terminal. A plain two-way yes or
+        // no keeps Approve and Deny: two buttons that say the same add nothing, and Enter and Esc were measured there.
+        val picks = ask?.takeIf { needsYou && tail != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S }
+            ?.let { CoreNotices.optionPicks(agent, it) }
+            ?.takeIf { it.size > 2 || HerdApproval.classify(checkNotNull(tail)) == null }
+        if (picks != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            picks.forEach { builder.addAction(optionAction(context, host, notice.session, agent, it, checkNotNull(tail).hashCode())) }
+        } else if (needsYou && prompt != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && HerdApproval.offersAnswers(agent)) {
             builder.addAction(answerAction(context, host, notice.session, agent, seq, prompt, HerdAnswer.APPROVE, R.string.notification_herd_approve))
             builder.addAction(answerAction(context, host, notice.session, agent, seq, prompt, HerdAnswer.DENY, R.string.notification_herd_deny))
         }
@@ -387,6 +400,29 @@ class ConnectionNotifier @Inject constructor() {
             .build()
     }
 
+    /** One option button of a core menu: [label] is the option as numbered on screen ("2. Yes, and ..."). */
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun optionAction(context: Context, host: Host, session: String, agent: HerdrAgentInfo, label: String, menu: Int): NotificationCompat.Action {
+        val option = label.substringBefore('.')
+        val tag = herdTag(host, session, agent.paneId)
+        val intent = Intent(context, TerminalManager::class.java).apply {
+            action = ACTION_HERD_ANSWER
+            putExtra(EXTRA_HERD_HOST, host.id)
+            putExtra(EXTRA_HERD_SESSION, session)
+            putExtra(EXTRA_HERD_PANE, agent.paneId)
+            putExtra(EXTRA_HERD_AGENT, agent.agent)
+            putExtra(EXTRA_HERD_OPTION, option)
+            putExtra(EXTRA_HERD_MENU, menu)
+            putExtra(EXTRA_HERD_TAG, tag)
+            putExtra(EXTRA_HERD_HOST_NAME, host.nickname)
+            agent.core?.turn?.let { putExtra(EXTRA_HERD_TURN, it) }
+        }
+        val pending = PendingIntent.getService(context, "$tag:option:$option".hashCode(), intent, pendingIntentFlags)
+        return NotificationCompat.Action.Builder(null, label, pending)
+            .setAuthenticationRequired(true)
+            .build()
+    }
+
     private fun newRunningNotification(context: Context): Notification {
         val builder = newNotificationBuilder(context, NOTIFICATION_CHANNEL)
         val res = context.resources
@@ -491,5 +527,9 @@ class ConnectionNotifier @Inject constructor() {
         const val EXTRA_HERD_PANE = "solutions.ormus.logos.extra.HERD_ANSWER_PANE"
         const val EXTRA_HERD_AGENT = "solutions.ormus.logos.extra.HERD_AGENT"
         const val EXTRA_HERD_ANSWER = "solutions.ormus.logos.extra.HERD_ANSWER"
+
+        /** Extras on an option button of a core menu: the option's number (a String, 1 to 9), and the hash of the notice's text (an Int). */
+        const val EXTRA_HERD_OPTION = "solutions.ormus.logos.extra.HERD_OPTION"
+        const val EXTRA_HERD_MENU = "solutions.ormus.logos.extra.HERD_MENU"
     }
 }

@@ -203,7 +203,7 @@ class HerdSession(
     private fun withPaneTail(notice: HerdAttention.Notice): HerdAttention.Notice {
         if (notice !is HerdAttention.Notice.NeedsYou) return notice
         val read = stdoutOrNull(AgentsBoard.readCommand(notice.session, notice.agent.paneId, HerdApproval.READ_LINES))
-        return notice.copy(paneTail = read?.let { HerdApproval.tail(it) }, prompt = read?.let(CoreNotices::fingerprint))
+        return notice.copy(paneTail = read?.let { HerdApproval.noticeTail(it) }, prompt = read?.let(CoreNotices::fingerprint))
     }
 
     // The attached session's own poll, beside the monitor's poll of the default: its agents get the same
@@ -313,7 +313,7 @@ class HerdSession(
     private fun withCoreScreen(notice: HerdAttention.Notice): HerdAttention.Notice {
         if (notice !is HerdAttention.Notice.NeedsYou) return notice
         val screen = runQuiet(CoreNotices.getCommand(notice.agent.paneId))?.takeIf { it.exitCode == null || it.exitCode == 0 }?.stdout?.let(CoreNotices::screenOf)
-        return notice.copy(paneTail = screen?.let { HerdApproval.tail(it) }, prompt = screen?.let(CoreNotices::fingerprint))
+        return notice.copy(paneTail = screen?.let { HerdApproval.noticeTail(it) }, prompt = screen?.let(CoreNotices::fingerprint))
     }
 
     private fun runQuiet(command: String): CommandOutput? = try {
@@ -618,6 +618,23 @@ class HerdSession(
         val fresh = CoreSource().parseOne(got.stdout, hostName, clock())
         CoreNotices.guard(fresh, turn, CoreNotices.screenOf(got.stdout), prompt)?.let { return@withContext it }
         val sent = runQuiet(CoreNotices.keysCommand(address, answer))
+        if (sent == null || (sent.exitCode != null && sent.exitCode != 0)) return@withContext HerdAnswerOutcome.Failed(oneLine(sent?.stderr.orEmpty()).ifBlank { "the key did not reach the terminal" })
+        coreAttention.answered(address)
+        HerdAnswerOutcome.Sent
+    }
+
+    /**
+     * Pick option [option] (its number) on the core agent's menu in terminal [address], from its notification's
+     * button: re-read the terminal and press the number only while [CoreNotices.guardOption] allows it (the same
+     * turn, the menu [mark] showed, an option of it).
+     */
+    suspend fun answerCoreOption(address: String, option: String, turn: Int?, mark: Int?): HerdAnswerOutcome = withContext(io) {
+        if (!CoreNotices.isAddress(address)) return@withContext HerdAnswerOutcome.Failed("not a terminal address")
+        val got = runQuiet(CoreNotices.getCommand(address))
+        if (got == null || (got.exitCode != null && got.exitCode != 0)) return@withContext HerdAnswerOutcome.Failed("could not read the terminal")
+        val fresh = CoreSource().parseOne(got.stdout, hostName, clock())
+        CoreNotices.guardOption(fresh, turn, CoreNotices.screenOf(got.stdout), mark, option)?.let { return@withContext it }
+        val sent = runQuiet(CoreNotices.optionKeysCommand(address, option))
         if (sent == null || (sent.exitCode != null && sent.exitCode != 0)) return@withContext HerdAnswerOutcome.Failed(oneLine(sent?.stderr.orEmpty()).ifBlank { "the key did not reach the terminal" })
         coreAttention.answered(address)
         HerdAnswerOutcome.Sent

@@ -54,6 +54,13 @@ sealed interface HerdAnswerOutcome {
 data class ApprovalPrompt(val approve: String, val deny: String)
 
 /**
+ * The numbered prompt at the end of a screen, as a "Needs you" shows it: [question], the line that asks it (null
+ * when nothing sits above its options), [options] as numbered on screen ("1. Yes"), and [shown], the screen's own
+ * lines from a few above the question through the last option, less the footer under it and any running timer.
+ */
+data class ScreenAsk(val question: String?, val options: List<String>, val shown: String)
+
+/**
  * Which "Needs you" notices get Approve and Deny, and the commands behind them.
  *
  * Measured on Sun (herdr 0.9.0, own throwaway session): at a blocked permission
@@ -123,6 +130,91 @@ object HerdApproval {
      * prompt stays. Null when [classify] finds no prompt. What a hash of "the prompt the notice showed" covers.
      */
     fun promptRegion(screen: String): String? = parse(screen)?.region
+
+    /**
+     * The menu at the end of [screen], any kind of it (a permission, a question with picks, a plan): its question
+     * and every option, so a notice says what is needed. Read from the whole screen: blank lines end a paragraph, so
+     * a question that wraps is one question. Null when the screen does not end on a menu: options numbered from 1 in
+     * a row, the cursor on exactly one of them (a list in the agent's own text has none), at most a footer below.
+     * Only text: whether a key may answer it is [classify]'s and [CoreNotices.guard]'s to say.
+     */
+    fun ask(screen: String): ScreenAsk? {
+        // Each line without its frame, for showing; [text] the same trimmed, for matching. Blank lines and rules stay:
+        // they end a paragraph.
+        val all = screen.lineSequence()
+            .map { line -> line.trimEnd().trimEnd { it in BOX_DRAWING || it.isWhitespace() }.trimStart { it in BOX_DRAWING } }
+            .toList()
+        val text = all.map { line -> line.trim().trim { it in BOX_DRAWING || it.isWhitespace() } }
+        val lines = all.indices.filter { text[it].isNotEmpty() }
+        val last = lines.indexOfLast { OPTION.matches(text[it]) }
+        if (last < 0) return null
+        // The last option's own lines (a description, wrapped text) run to the first blank line, a few at most; the
+        // footer is below. More lines than that close against it are the agent's text after a menu, not a menu.
+        var end = last
+        while (end + 1 < lines.size && lines[end + 1] == lines[end] + 1) {
+            if (end - last == FOOTER_LINES) return null
+            end++
+        }
+        if (lines.size - 1 - end > FOOTER_LINES) return null
+        // Up from the last option to the one numbered 1; a description or wrapped text may sit between.
+        val options = ArrayList<Pair<Int, MatchResult>>()
+        var gap = 0
+        for (p in last downTo 0) {
+            val match = OPTION.matchEntire(text[lines[p]])
+            if (match == null) {
+                if (++gap > FOOTER_LINES) return null
+                continue
+            }
+            val number = match.groupValues[2].toInt()
+            if (options.isNotEmpty() && number != options.last().second.groupValues[2].toInt() - 1) return null
+            options += p to match
+            gap = 0
+            if (number == 1) break
+        }
+        val first = options.last().first
+        if (options.last().second.groupValues[2] != "1" || options.count { it.second.groupValues[1].isNotEmpty() } != 1) return null
+        // Above the options, paragraph by paragraph (a blank line or a rule ends one), the agent's status line left out.
+        val paragraphs = ArrayList<MutableList<Int>>()
+        for (i in lines.subList(0, first).filterNot { STATUS.containsMatchIn(text[it]) }) {
+            val prev = paragraphs.lastOrNull()?.last()
+            if (prev != null && (prev + 1 until i).none { text[it].isEmpty() }) paragraphs.last() += i else paragraphs += mutableListOf(i)
+        }
+        // The question: the nearest of the last few paragraphs that asks one (judged on its end), else the one just above.
+        val near = paragraphs.takeLast(QUESTION_PARAGRAPHS)
+        val asked = near.lastOrNull { p -> p.takeLast(QUESTION_LINES).joinToString(" ") { text[it] }.endsWith("?") } ?: near.lastOrNull()
+        val at = asked?.let { paragraphs.indexOf(it) } ?: paragraphs.size
+        // A question longer than a tail keeps its start and its end, where it asks.
+        val question = asked?.let { p -> (if (p.size <= TAIL_LINES) p.map { text[it] } else listOf(text[p.first()], "…") + p.takeLast(TAIL_LINES - 2).map { text[it] }).joinToString(" ") }
+        // Room, in lines: the menu whole, the question whole, then what it asks about (a command), then what is above.
+        val menu = (first..end).map { lines[it] }
+        var room = TAIL_LINES - menu.size - (if (question != null) 1 else 0)
+        // The paragraph next to the menu gets its room first (a command), then the ones above it. One longer than the room
+        // keeps its first line and its end, with a mark where lines were left out.
+        val between = paragraphs.drop(at + 1).asReversed().map { p ->
+            val fit = maxOf(room, 2)
+            room -= minOf(p.size, fit)
+            if (p.size <= fit) p.joinToString("\n") { all[it] } else (listOf(all[p.first()], CUT) + p.takeLast(fit - 1).map { all[it] }).joinToString("\n")
+        }.asReversed()
+        val context = ArrayList<String>()
+        for (p in paragraphs.take(at).asReversed()) {
+            if (room <= 0) break
+            context.add(0, p.takeLast(room).joinToString("\n") { all[it] })
+            room -= p.size
+        }
+        val blocks = context + listOfNotNull(question) + between
+        return ScreenAsk(
+            question = question,
+            options = options.asReversed().map { (_, m) -> "${m.groupValues[2]}. ${m.groupValues[3]}" },
+            shown = (blocks.joinToString("\n\n").ifEmpty { null }?.let { it + "\n" } ?: "") + menu.joinToString("\n") { all[it] },
+        )
+    }
+
+    /**
+     * What a "Needs you" shows of [screen]: its menu ([ask]) when it ends on one, else its last lines ([tail]).
+     * The phone reads the menu again from this text, so it holds what [ask] needs: every option, the question, and
+     * above them only what is left of the tail's room.
+     */
+    fun noticeTail(screen: String): String? = ask(screen)?.shown ?: tail(screen)
 
     private class Parsed(val prompt: ApprovalPrompt, val region: String)
 
@@ -202,6 +294,15 @@ object HerdApproval {
 
     // Lines above a prompt's first option that belong to it: the question and the command.
     private const val QUESTION_LINES = 4
+
+    // The agent's own status line above a prompt (a spinner, "esc to interrupt"): no part of what it asks.
+    private val STATUS = Regex("""^[✢✳✶✻✽]\s|\(\s*\d+\s*[smh]\b[^)]*esc to interrupt[^)]*\)\s*$""", RegexOption.IGNORE_CASE)
+
+    // Where a notice leaves out the middle of a long command.
+    private const val CUT = "  …"
+
+    // How many paragraphs above a menu may hold its question (Codex puts its question four up, over the command).
+    private const val QUESTION_PARAGRAPHS = 4
 
     // A running timer or token count: it ticks while the prompt stays, so it is not part of what the prompt says.
     private val VOLATILE = Regex("""\(\d+\s*[smh]\b|esc to interrupt|\d[\d.,]*k?\s+tokens""", RegexOption.IGNORE_CASE)

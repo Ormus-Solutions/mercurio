@@ -21,6 +21,8 @@ The seals of one kintsugi pass, by pull request number. The entries below are up
 
 ### Changed
 - Notices: a Finished notice makes no sound, and two or more fold into one silent group in the shade; a Needs you keeps its sound and stays one notice per agent. Finished is a new silent channel in Android settings, and the old sounding one is removed (#351)
+- Notices: a herdr-core Claude agent's Needs you gets one button per option of its menu (up to three; a permission or a question with picks), each held to the agent's turn and to the menu the notice showed; a plain two-way yes or no keeps Approve and Deny
+- Notices: a Needs you says what is needed: collapsed, the agent's question ("Which store should the cache use?"), with its place in the header; expanded, where it is, then the question and every option of its numbered prompt (a question with picks too, not only a yes or no), without the footer under it. A pane with no numbered prompt shows its end as before
 - Console: no pill around the key row; the keys sit on the bar, each in its own box, and the compose box keeps its own group
 - The Inbox and Spaces log in in the background only to Herdr machines (a saved host that starts Herdr at login, or a machine where a console found Herdr), not to every saved host (#305)
 

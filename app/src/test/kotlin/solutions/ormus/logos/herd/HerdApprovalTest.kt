@@ -401,4 +401,271 @@ class HerdApprovalTest {
 
         assertEquals(HerdAnswerOutcome.Failed("pane w1:p1 not found"), session(host).answer("w1:p1", HerdAnswer.APPROVE, seq = null))
     }
+
+    // A Needs you says what is needed (Ormus, 2026-11-26: "I want it to be easier to know what is needed from me"):
+    // the question and every option, not only a yes or no. The prompt is read from the whole screen.
+
+    private val permission = """
+        ⏺ Bash(touch a.txt)
+
+         Bash command
+
+           touch a.txt
+           Make a file
+
+         Do you want to proceed?
+         ❯ 1. Yes
+           2. Yes, and always allow access to scratch/ from this project
+           3. No, and tell Claude what to do differently (esc)
+
+         Esc to cancel · Tab to amend
+    """.trimIndent()
+
+    // Claude Code's question with picks: a question that wraps, options with descriptions, below 30 lines of output.
+    private val picks = (1..30).joinToString("\n") { "output line $it" } + "\n" + """
+         ☐ Store
+
+         Which store should the cache use when the
+         server restarts often?
+
+         ❯ 1. Files
+              One folder, easy to clear
+           2. Database
+              Shared with the app
+           3. Memory
+              Fast, lost on restart
+           4. Redis
+              Needs a server
+           5. Type something.
+           6. Chat about this
+
+         Enter to select · ↑/↓ to navigate · Esc to cancel
+    """.trimIndent()
+
+    private fun assertSameAsk(ask: ScreenAsk) {
+        // What the notice carries is read again on the phone: it must give the same question and options.
+        val again = checkNotNull(HerdApproval.ask(ask.shown))
+        assertEquals(ask.question, again.question)
+        assertEquals(ask.options, again.options)
+    }
+
+    @Test
+    fun ask_onAPermissionPrompt_isItsQuestionAndEveryOption_lessTheFooter() {
+        val ask = checkNotNull(HerdApproval.ask(permission))
+
+        assertEquals("Do you want to proceed?", ask.question)
+        assertEquals(
+            listOf("1. Yes", "2. Yes, and always allow access to scratch/ from this project", "3. No, and tell Claude what to do differently (esc)"),
+            ask.options,
+        )
+        assertTrue(ask.shown.contains("touch a.txt"))
+        assertTrue(ask.shown.endsWith("  3. No, and tell Claude what to do differently (esc)"))
+        assertFalse(ask.shown.contains("Esc to cancel"))
+        assertSameAsk(ask)
+    }
+
+    @Test
+    fun ask_onAWrappedQuestionWithManyPicks_keepsTheWholeQuestionAndEveryOption() {
+        val ask = checkNotNull(HerdApproval.ask(picks))
+
+        assertEquals("Which store should the cache use when the server restarts often?", ask.question)
+        assertEquals(listOf("1. Files", "2. Database", "3. Memory", "4. Redis", "5. Type something.", "6. Chat about this"), ask.options)
+        assertTrue(ask.shown.contains("One folder, easy to clear"))
+        assertFalse(ask.shown.contains("Enter to select"))
+        assertFalse(ask.shown.contains("output line"))
+        assertTrue(ask.shown.lines().count { it.isNotBlank() } <= HerdApproval.TAIL_LINES)
+        assertSameAsk(ask)
+    }
+
+    @Test
+    fun noticeTail_ofAPrompt_isWhatTheNoticeShows_andOfAnythingElseTheTail() {
+        assertEquals(HerdApproval.ask(picks)!!.shown, HerdApproval.noticeTail(picks))
+        val text = "I changed the parser.\n\nShould I also update the docs?"
+        assertEquals(HerdApproval.tail(text), HerdApproval.noticeTail(text))
+        assertNull(HerdApproval.noticeTail("\n  \n────\n"))
+    }
+
+    @Test
+    fun ask_onACodexPrompt_isTheQuestionAboveTheCommand() {
+        val screen = "Would you like to run the following command?\n\n  \$ rm -rf build\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\nPress enter to confirm or esc to cancel"
+        val ask = checkNotNull(HerdApproval.ask(screen))
+
+        assertEquals("Would you like to run the following command?", ask.question)
+        assertTrue(ask.shown.contains("\$ rm -rf build"))
+        assertSameAsk(ask)
+    }
+
+    @Test
+    fun ask_isNotAListInTheAgentsOwnText() {
+        // No option has the menu's cursor: the agent printed a list and asks in words below it.
+        val screen = "⏺ I found three ways to do it:\n  1. Cache the result\n  2. Batch the calls\n  3. Drop the field\n\n  Which one should I take?\n\n╭──────╮\n│ >    │\n╰──────╯\n  ? for shortcuts"
+        assertNull(HerdApproval.ask(screen))
+        assertTrue(HerdApproval.noticeTail(screen)!!.contains("Which one should I take?"))
+        assertNull(HerdApproval.ask("Will delete:\n1. build/\n2. dist/\nContinue? [y/N]"))
+    }
+
+    @Test
+    fun ask_keepsContentThatLooksLikeATimer_andLeavesOutTheStatusLine() {
+        val screen = "Bash command\n\n  ./count.sh\n\n✻ Running… (3s · esc to interrupt)\n\nRaise the limit to 8000 tokens per call?\n❯ 1. Yes\n    Waits (30s) between calls\n  2. No"
+        val ask = checkNotNull(HerdApproval.ask(screen))
+
+        assertEquals("Raise the limit to 8000 tokens per call?", ask.question)
+        assertTrue(ask.shown.contains("Waits (30s) between calls"))
+        assertFalse(ask.shown.contains("Running"))
+    }
+
+    @Test
+    fun ask_keepsEveryOption_whenThePromptIsLongerThanTheTail() {
+        val options = (1..9).map { if (it == 1) "❯ 1. Option 1" else "  $it. Option $it" }
+        val screen = (listOf("line a", "line b", "line c", "line d", "", "Pick one?") + options).joinToString("\n")
+        val ask = checkNotNull(HerdApproval.ask(screen))
+
+        assertEquals((1..9).map { "$it. Option $it" }, ask.options)
+        assertEquals("Pick one?", ask.question)
+        assertTrue(ask.shown.lines().count { it.isNotBlank() } <= HerdApproval.TAIL_LINES)
+        assertFalse(ask.shown.contains("line a"))
+    }
+
+    @Test
+    fun ask_isNullWithoutAMenuAtTheEnd() {
+        assertNull(HerdApproval.ask("just\nsome\noutput"))
+        // Options that do not start at 1.
+        assertNull(HerdApproval.ask("Pick?\n❯ 2. Two\n  3. Three"))
+        // A menu far above the end is not what the agent waits on.
+        assertNull(HerdApproval.ask("Pick?\n❯ 1. One\n  2. Two\nline\nline\nline\nline"))
+        // Two cursors is no menu.
+        assertNull(HerdApproval.ask("Pick?\n❯ 1. One\n❯ 2. Two"))
+        assertNull(HerdApproval.ask("\n  \n────\n"))
+    }
+
+    // The menus of the real screens in collie/: each gives its question and every option, and reads the same again.
+
+    @Test
+    fun ask_onTheRealScreens_isTheirQuestionAndEveryOption() {
+        fun ask(name: String) = checkNotNull(HerdApproval.ask(collie(name))) { name }.also(::assertSameAsk)
+
+        ask("claude--permission-bash").let {
+            assertEquals("Do you want to proceed?", it.question)
+            assertEquals(3, it.options.size)
+            assertTrue(it.shown.contains("mkfifo fixture-fifo"))
+            assertFalse(it.shown.contains("Esc to cancel"))
+        }
+        ask("claude--select-menu").let {
+            assertEquals("Which color theme should the dashboard use?", it.question)
+            assertEquals(listOf("1. Red", "2. Green", "3. Blue", "4. Type something.", "5. Chat about this"), it.options)
+            assertTrue(it.shown.contains("A cool, professional theme"))
+            assertFalse(it.shown.contains("Enter to select"))
+        }
+        ask("claude--plan-approval").let {
+            assertEquals("Claude has written up a plan and is ready to execute. Would you like to proceed?", it.question)
+            assertEquals(4, it.options.size)
+            // The last option's own line under it stays; the footer after the blank line goes.
+            assertTrue(it.shown.contains("shift+tab to approve with this feedback"))
+            assertFalse(it.shown.contains("ctrl+g"))
+        }
+        ask("codex--v0156-approval-exec-2opt").let {
+            assertEquals("Reason: May I write `multi.txt` by running the exact heredoc command you provided?", it.question)
+            assertTrue(it.shown.contains("\$ cat <<'EOF' > multi.txt"))
+            assertTrue(it.shown.lines().any { line -> line.trim() == "EOF" })
+        }
+        ask("codex--v0156-approval-exec-wrapped-50").let {
+            assertEquals("Reason: May I run `touch narrow-approval-test.txt` to create the requested file?", it.question)
+            assertEquals(3, it.options.size)
+            assertTrue(it.shown.contains("(p)"))
+            assertTrue(it.shown.trimEnd().endsWith("(esc)"))
+        }
+        listOf("claude--permission-edit", "codex--v0156-approval-patch").forEach { name ->
+            val it = ask(name)
+            assertTrue(name, it.question != null && it.options.size >= 2)
+        }
+    }
+
+    @Test
+    fun ask_keepsAQuestionOfSixLines_whole() {
+        val question = (1..6).joinToString("\n") { "part $it of the question," } + "\nso, may I go on?"
+        val ask = checkNotNull(HerdApproval.ask("output\n\n$question\n\n❯ 1. Yes\n  2. No\n\nEsc to cancel"))
+        assertEquals((1..6).joinToString(" ") { "part $it of the question," } + " so, may I go on?", ask.question)
+        assertSameAsk(ask)
+    }
+
+    @Test
+    fun ask_keepsTheFirstLineOfALongCommandUnderTheQuestion() {
+        val command = "  \$ cat <<'EOF' > conf\n" + (1..6).joinToString("\n") { "  line $it" } + "\n  EOF"
+        val screen = "Would you like to run the following command?\n\n$command\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\nPress enter to confirm or esc to cancel"
+        val ask = checkNotNull(HerdApproval.ask(screen))
+
+        assertEquals("Would you like to run the following command?", ask.question)
+        assertTrue(ask.shown.contains("\$ cat <<'EOF' > conf"))
+        assertTrue(ask.shown.lines().any { it.trim() == "EOF" })
+        assertSameAsk(ask)
+    }
+
+    @Test
+    fun ask_keepsAQuestionThatSaysEscToInterrupt_andTheLastOptionsDescription() {
+        val screen = "Should esc to interrupt stop the build too?\n❯ 1. Yes\n  2. No\n     It goes on in the background\n\nEsc to cancel"
+        val ask = checkNotNull(HerdApproval.ask(screen))
+        assertEquals("Should esc to interrupt stop the build too?", ask.question)
+        assertTrue(ask.shown.contains("It goes on in the background"))
+        assertSameAsk(ask)
+    }
+
+    // Codex at 50 columns, with a Reason that is no question: the command next to the menu gets its room first.
+    private val codexHeredoc = """
+          Would you like to run the following command?
+
+          Environment: local
+
+          Reason: I write the file with the exact
+          heredoc command you gave.
+
+          ${'$'} cat <<'EOF' > multi.txt
+          line one
+          line two
+          EOF
+
+        › 1. Yes, proceed (y)
+          2. Yes, and don't ask again for commands that
+             start with `cat`
+             (p)
+          3. No, and tell Codex what to do differently
+             (esc)
+
+          Press enter to confirm or esc to cancel
+    """.trimIndent()
+
+    @Test
+    fun ask_givesTheCommandNextToTheMenuItsRoomFirst() {
+        val ask = checkNotNull(HerdApproval.ask(codexHeredoc))
+
+        assertEquals("Would you like to run the following command?", ask.question)
+        listOf("${'$'} cat <<'EOF' > multi.txt", "line one", "line two").forEach { assertTrue(it, ask.shown.contains(it)) }
+        // Back in screen order: what sits above the command stays above it, and the command ends next to the menu.
+        val at = listOf("Environment: local", "Reason: I write", "${'$'} cat <<'EOF'").map { ask.shown.indexOf(it) }
+        assertTrue("$at", at.all { it >= 0 } && at == at.sorted())
+        val lines = ask.shown.lines().filter { it.isNotBlank() }
+        assertEquals("EOF", lines[lines.indexOfFirst { it.trim().startsWith("› 1.") } - 1].trim())
+        assertSameAsk(ask)
+    }
+
+    @Test
+    fun ask_cutsACommandTooLongForTheRoom_keepingItsFirstLineAndItsEnd() {
+        val command = "  ${'$'} cat <<'EOF' > conf\n" + (1..20).joinToString("\n") { "  line $it" } + "\n  EOF"
+        val ask = checkNotNull(HerdApproval.ask("Would you like to run the following command?\n\n$command\n\n› 1. Yes, proceed (y)\n  2. No (esc)\n\nPress enter to confirm or esc to cancel"))
+
+        assertTrue(ask.shown.contains("${'$'} cat <<'EOF' > conf"))
+        assertTrue(ask.shown.lines().any { it.trim() == "…" })
+        assertTrue(ask.shown.lines().any { it.trim() == "EOF" })
+        assertFalse(ask.shown.contains("line 5\n"))
+        assertSameAsk(ask)
+    }
+
+    @Test
+    fun ask_keepsTheStartAndTheEndOfAQuestionLongerThanTheTail() {
+        val question = (1..14).joinToString("\n") { "part $it of the question," } + "\nso, may I go on?"
+        val ask = checkNotNull(HerdApproval.ask("Earlier text?\n\n$question\n\n❯ 1. Yes\n  2. No"))
+
+        assertTrue(ask.question!!, ask.question!!.startsWith("part 1 of the question,"))
+        assertTrue(ask.question!!, ask.question!!.endsWith("so, may I go on?"))
+        assertSameAsk(ask)
+    }
 }

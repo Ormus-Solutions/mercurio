@@ -40,6 +40,30 @@ object CoreNotices {
     /** Agent kinds whose permission prompt Enter and Esc answer. INFERRED from the TUI path ([HerdApproval.PROVEN_KINDS]): same agent, same prompt; not measured on herdr-core. */
     val PROVEN_KINDS = setOf("claude", "claude-code")
 
+    /**
+     * Agent kinds whose menu option's own number picks it and answers. INFERRED from the TUI path
+     * ([HerdApproval.OPTION_KINDS], measured for claude): same agent, same menu; not measured on herdr-core.
+     */
+    val OPTION_KINDS = setOf("claude", "claude-code")
+
+    /** At most this many option buttons: what a notification shows. */
+    const val MAX_PICKS = 3
+
+    // An option that opens a text box instead of answering ("Type something.", "Chat about this", a plan's "Tell Claude
+    // what to change"); and the cursor on one, where a digit may type into that box instead of picking.
+    private const val FREE = """(Type something|Chat about this|Tell (Claude|Codex) what to change)"""
+    private val FREE_TEXT = Regex("""^\d+\.\s+$FREE\b""", RegexOption.IGNORE_CASE)
+    private val CURSOR_ON_FREE_TEXT = Regex("""^\s*[❯›>]\s*\d+[.)]\s+$FREE""", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE))
+
+    // A multi-select box: a number there toggles it and answers nothing.
+    private val CHECKBOX = Regex("""^\d+\.\s+(\[[ xX✓✔]?]|[☐☑☒◯◉○●])""")
+
+    // The tab bar of a set of questions: a number there moves on to the next question.
+    private val QUESTION_SET = Regex("""✔\s*Submit""")
+
+    // An option's number as a key: one digit, 1 to 9.
+    private val OPTION_KEY = Regex("[1-9]")
+
     // herdr-core terminal addresses ("t15", "box/t7"); anything else is refused before it reaches a shell.
     // The first character is a letter or digit, so an address is never read as an option of `hc`.
     private val ADDRESS = Regex("[A-Za-z0-9][A-Za-z0-9_.:/-]*")
@@ -94,6 +118,52 @@ object CoreNotices {
     }
 
     /**
+     * The options of [ask] that a core "Needs you" offers as buttons, one each (Ormus, 2026-11-26: the options
+     * 1, 2, 3, not only yes or no): a permission or a question block of a kind where the option's number picks it,
+     * with a turn to hold the answer to. Free-text options are left out (they open a box, they answer nothing).
+     * Null when nothing may show: more picks than [MAX_PICKS], a multi-select, a set of questions.
+     */
+    fun optionPicks(agent: HerdrAgentInfo, ask: ScreenAsk): List<String>? {
+        val core = agent.core ?: return null
+        if (agent.agentStatus != HerdrAgentStatus.BLOCKED || core.turn == null || agent.agent !in OPTION_KINDS) return null
+        if (core.needs != NeedsYouKind.PERMISSION && core.needs != NeedsYouKind.QUESTION) return null
+        if (ask.options.any { CHECKBOX.containsMatchIn(it) } || QUESTION_SET.containsMatchIn(ask.shown) || CURSOR_ON_FREE_TEXT.containsMatchIn(ask.shown)) return null
+        return ask.options.filterNot { FREE_TEXT.containsMatchIn(it) }.takeIf { it.size in 1..MAX_PICKS }
+    }
+
+    /**
+     * Whether option [option] (its number) may go to the core agent re-read just now ([fresh], its [screen]): null
+     * when it may, else why not. It goes only while the agent blocks on a menu in the turn the notice was raised at
+     * ([turn]), the menu still reads as the notice showed it ([mark]: the hash of the notice's text,
+     * [HerdApproval.noticeTail]), and [option] is one of its picks. A notice with no [mark] cannot prove it.
+     */
+    fun guardOption(fresh: Agent?, turn: Int?, screen: String?, mark: Int?, option: String): HerdAnswerOutcome? {
+        val state = fresh?.state
+        val menu = state is AgentState.NeedsYou && (state.kind == NeedsYouKind.PERMISSION || state.kind == NeedsYouKind.QUESTION)
+        return when {
+            fresh == null || !menu || fresh.kind !in OPTION_KINDS -> HerdAnswerOutcome.NotBlocked
+
+            turn == null || fresh.turn != turn -> HerdAnswerOutcome.PromptChanged
+
+            mark == null -> HerdAnswerOutcome.Unproven
+
+            else -> {
+                val ask = screen?.let(HerdApproval::ask)
+                val picks = ask?.options?.filterNot { FREE_TEXT.containsMatchIn(it) }.orEmpty()
+                when {
+                    ask == null || ask.shown.hashCode() != mark || picks.none { it.substringBefore('.') == option } -> HerdAnswerOutcome.PromptChanged
+
+                    // Judged on the whole screen, not only on what the notice showed: a set of questions whose tab bar
+                    // the notice left out, a multi-select, a cursor on free text. A number there does not just answer.
+                    QUESTION_SET.containsMatchIn(screen) || ask.options.any { CHECKBOX.containsMatchIn(it) } || CURSOR_ON_FREE_TEXT.containsMatchIn(ask.shown) -> HerdAnswerOutcome.Unproven
+
+                    else -> null
+                }
+            }
+        }
+    }
+
+    /**
      * What identifies the prompt a notice showed: a hash of the permission prompt on its screen (the question,
      * the command and the options, [HerdApproval.promptRegion]), not of the footer or status lines under it,
      * which change while the prompt stays. Null when the screen shows no such prompt. Whether `turn` changes on
@@ -125,6 +195,12 @@ object CoreNotices {
 
     /** `hc keys <address> <key>` through the login shell: Enter approves, Esc denies (inferred, see [PROVEN_KINDS]). */
     fun keysCommand(address: String, answer: HerdAnswer): String = HerdrApi.loginShell("hc keys ${checked(address)} ${answer.key}")
+
+    /** `hc keys <address> <n>` through the login shell: the option's number alone picks it (inferred, see [OPTION_KINDS]). */
+    fun optionKeysCommand(address: String, option: String): String {
+        require(OPTION_KEY.matches(option)) { "Unexpected option key: $option" }
+        return HerdrApi.loginShell("hc keys ${checked(address)} $option")
+    }
 
     private fun checked(address: String): String {
         require(ADDRESS.matches(address)) { "Unexpected herdr-core address: $address" }

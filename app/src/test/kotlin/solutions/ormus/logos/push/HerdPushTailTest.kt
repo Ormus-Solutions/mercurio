@@ -270,7 +270,8 @@ class HerdPushTailTest {
 
         val read = reading(session).read(anyKey, notice, 1_000) as HerdPushTail.Read.Text
 
-        assertTrue("the 12-line tail alone shows no prompt", CoreNotices.fingerprint(read.text) == null)
+        // The notice's text keeps the menu but not every line above it, so its own hash is not the prompt's.
+        assertTrue("the notice's text alone cannot prove the prompt", CoreNotices.fingerprint(read.text) != CoreNotices.fingerprint(full))
         assertEquals(CoreNotices.fingerprint(full), read.prompt)
         assertTrue(read.prompt != null)
     }

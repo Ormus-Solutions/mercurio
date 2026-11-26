@@ -248,6 +248,7 @@ notify:needs-you-open
 notify:finished-open
 notify:approve
 notify:deny
+notify:option
 notify:answer-connect
 launch:chat
 launch:board

@@ -204,6 +204,47 @@ class ConnectionNotifierHerdTest {
     }
 
     @Test
+    fun needsYou_saysTheQuestion_andShowsEveryOptionWithoutTheFooter() {
+        val tail = "Which store should the cache use?\n❯ 1. Files\n  2. Database\n  3. Type something.\n\nEnter to select · Esc to cancel"
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(agent, "~Demo", "1", paneTail = tail))
+
+        val posted = shadowOf(manager).allNotifications.single()
+        // Collapsed, the shade says what is asked, and its header which agent asks; expanded, where, then the question
+        // and every option.
+        assertEquals("Which store should the cache use?", posted.extras.getCharSequence("android.text").toString())
+        assertEquals("~Demo / 1 · Docs site build", posted.extras.getCharSequence("android.subText").toString())
+        assertEquals(
+            "~Demo / 1 · Docs site build\n\nWhich store should the cache use?\n❯ 1. Files\n  2. Database\n  3. Type something.",
+            posted.extras.getCharSequence("android.bigText").toString(),
+        )
+    }
+
+    @Test
+    fun needsYou_fromAWholeScreenRead_saysTheWholeWrappedQuestion_andEveryPick() {
+        // As the three readers carry it: the whole screen made into the notice's text (HerdApproval.noticeTail).
+        val screen = (1..30).joinToString("\n") { "output line $it" } +
+            "\n\nWhich store should the cache use when the\nserver restarts often?\n\n❯ 1. Files\n     One folder\n  2. Database\n     Shared\n" +
+            "  3. Memory\n     Fast\n  4. Redis\n     Needs a server\n  5. Type something.\n  6. Chat about this\n\nEnter to select · Esc to cancel"
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(agent, "~Demo", "1", paneTail = solutions.ormus.logos.herd.HerdApproval.noticeTail(screen)))
+
+        val posted = shadowOf(manager).allNotifications.single()
+        assertEquals("Which store should the cache use when the server restarts often?", posted.extras.getCharSequence("android.text").toString())
+        val big = posted.extras.getCharSequence("android.bigText").toString()
+        listOf("1. Files", "2. Database", "3. Memory", "4. Redis", "5. Type something.", "6. Chat about this").forEach { assertTrue(it, big.contains(it)) }
+        assertFalse(big.contains("Enter to select"))
+    }
+
+    @Test
+    fun needsYou_withoutANumberedPrompt_keepsTheEndOfThePane() {
+        val tail = "I changed the parser.\nShould I also update the docs?"
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(agent, "~Demo", "1", paneTail = tail))
+
+        val posted = shadowOf(manager).allNotifications.single()
+        assertEquals("~Demo / 1 · Docs site build", posted.extras.getCharSequence("android.text").toString())
+        assertEquals("~Demo / 1 · Docs site build\n\n$tail", posted.extras.getCharSequence("android.bigText").toString())
+    }
+
+    @Test
     fun coreNeedsYou_permission_approveCarriesTheTurn_andTheTapCarriesNoHerdPane() {
         val core = HerdrAgentInfo(
             paneId = "t1",
@@ -226,6 +267,75 @@ class ConnectionNotifierHerdTest {
         assertFalse(tap.hasExtra(MainActivity.EXTRA_HERD_PANE))
         assertFalse(tap.hasExtra(MainActivity.EXTRA_HERD_SESSION))
         assertEquals(host.getUri(), tap.data)
+    }
+
+    private val coreMenu = "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to scratch/\n  3. No, and tell Claude what to do differently (esc)"
+
+    private fun coreAgent(kind: NeedsYouKind) = HerdrAgentInfo(paneId = "t1", agent = "claude-code", agentStatus = HerdrAgentStatus.BLOCKED, core = CoreFacts(kind, turn = 4))
+
+    @Test
+    fun coreNeedsYou_menu_oneButtonPerOption_heldToTheTurnAndTheMenu() {
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(coreAgent(NeedsYouKind.PERMISSION), "alpha", "main", paneTail = coreMenu, prompt = CoreNotices.fingerprint(coreMenu), session = CoreNotices.SESSION))
+
+        val posted = shadowOf(manager).allNotifications.single()
+        // Ormus, 2026-11-26: the options 1, 2, 3, not only yes or no; each button picks its own.
+        assertEquals(listOf("1. Yes", "2. Yes, and always allow access to scratch/", "3. No, and tell Claude what to do differently (esc)"), posted.actions.map { it.title.toString() })
+        posted.actions.forEachIndexed { i, action ->
+            assertTrue("${action.title} asks for the unlock", action.isAuthenticationRequired)
+            val pick = shadowOf(action.actionIntent).savedIntent
+            assertEquals(ConnectionNotifier.ACTION_HERD_ANSWER, pick.action)
+            assertEquals("${i + 1}", pick.getStringExtra(ConnectionNotifier.EXTRA_HERD_OPTION))
+            assertEquals(coreMenu.hashCode(), pick.getIntExtra(ConnectionNotifier.EXTRA_HERD_MENU, 0))
+            assertEquals(4, pick.getIntExtra(ConnectionNotifier.EXTRA_HERD_TURN, -1))
+            assertFalse(pick.hasExtra(ConnectionNotifier.EXTRA_HERD_ANSWER))
+            val request = HerdAnswerRequest.from(pick)!!
+            assertEquals("${i + 1}", request.option)
+            assertEquals(null, request.answer)
+        }
+        // Three buttons, three intents: none may stand in for another.
+        val intents = posted.actions.map { shadowOf(it.actionIntent).savedIntent }
+        assertEquals(3, intents.map { it.getStringExtra(ConnectionNotifier.EXTRA_HERD_OPTION) }.toSet().size)
+    }
+
+    @Test
+    fun anAnswerRequest_isOneAnswerOrOneOptionNumber_neverBothOrNeither() {
+        fun intent(answer: String?, option: String?) = Intent().apply {
+            putExtra(ConnectionNotifier.EXTRA_HERD_PANE, "t1")
+            answer?.let { putExtra(ConnectionNotifier.EXTRA_HERD_ANSWER, it) }
+            option?.let { putExtra(ConnectionNotifier.EXTRA_HERD_OPTION, it) }
+        }
+        assertEquals("2", HerdAnswerRequest.from(intent(null, "2"))?.option)
+        assertEquals(HerdAnswer.APPROVE, HerdAnswerRequest.from(intent("APPROVE", null))?.answer)
+        assertEquals(null, HerdAnswerRequest.from(intent("APPROVE", "2")))
+        assertEquals(null, HerdAnswerRequest.from(intent(null, null)))
+        listOf("0", "10", "a", "1 2", "").forEach { assertEquals(it, null, HerdAnswerRequest.from(intent(null, it))) }
+    }
+
+    @Test
+    fun coreNeedsYou_questionWithPicks_getsAButtonPerPick_lessTheFreeText() {
+        val tail = "Which store should the cache use?\n❯ 1. Files\n  2. Database\n  3. Type something."
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(coreAgent(NeedsYouKind.QUESTION), "alpha", "main", paneTail = tail, session = CoreNotices.SESSION))
+
+        assertEquals(listOf("1. Files", "2. Database"), shadowOf(manager).allNotifications.single().actions.map { it.title.toString() })
+    }
+
+    @Test
+    fun coreNeedsYou_menuTooLongForButtons_keepsApproveAndDeny_onlyOnAYesOrNo() {
+        val yesNo = "Run it?\n❯ 1. Yes\n  2. Yes, and allow a\n  3. Yes, and allow b\n  4. No"
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(coreAgent(NeedsYouKind.PERMISSION), "alpha", "main", paneTail = yesNo, prompt = CoreNotices.fingerprint(yesNo), session = CoreNotices.SESSION))
+        assertEquals(listOf("Approve", "Deny"), shadowOf(manager).allNotifications.single().actions.map { it.title.toString() })
+
+        manager.cancelAll()
+        val picks = "Pick?\n❯ 1. A\n  2. B\n  3. C\n  4. D"
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(coreAgent(NeedsYouKind.QUESTION), "alpha", "main", paneTail = picks, session = CoreNotices.SESSION))
+        assertTrue(shadowOf(manager).allNotifications.single().actions.isNullOrEmpty())
+    }
+
+    @Test
+    fun aHerdrTuiNeedsYou_withAMenu_keepsApproveAndDeny() {
+        // Option buttons are for herdr-core only: the TUI path keeps what it had.
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(agent, "~Demo", "1", paneTail = coreMenu, prompt = CoreNotices.fingerprint(coreMenu)))
+        assertEquals(listOf("Approve", "Deny"), shadowOf(manager).allNotifications.single().actions.map { it.title.toString() })
     }
 
     @Test
