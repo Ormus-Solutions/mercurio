@@ -19,7 +19,11 @@ package solutions.ormus.logos.push
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import org.connectbot.data.entity.Host
 import org.connectbot.util.HostConstants
 import solutions.ormus.logos.herd.CoreFacts
@@ -60,11 +64,26 @@ data class HerdPushAlert(
     @SerialName("tab_id") val tabId: String? = null,
     val tab: String? = null,
     val ts: Long = 0,
+    /** Core only: the time in milliseconds, which orders a clearing and the next block of one second. Null from an older watcher. */
+    @SerialName("ts_ms") val tsMs: Long? = null,
     /** Core only: why the agent blocks (`permission`, `question`, `auth`). */
     val kind: String? = null,
     /** Core only: the agent's turn when it blocked or finished. */
     val turn: Int? = null,
+    /**
+     * Core only: this push says the terminal's block was answered elsewhere (`"state":"cleared"`). Set by [parse], not
+     * read from the message: the state of a clearing is none of [HerdrAgentStatus]'s, so a phone that knows
+     * nothing of it reads it as unknown and posts nothing.
+     */
+    @Transient val cleared: Boolean = false,
 ) {
+    /**
+     * This block is a late retry of one answered since: it is no newer than the clearing [c]. With milliseconds on both,
+     * they decide (a block of the same second after the clearing rings). Without, whole seconds decide, and only a
+     * strictly older block is late: the same second cannot be ordered, and the safe side is to ring.
+     */
+    fun isNoNewerThan(c: Clearing): Boolean = if (tsMs != null && c.tsMs != null) tsMs <= c.tsMs else ts < c.ts
+
     /** The notice the live monitor would post for this change; null for states that get none. */
     fun notice(): HerdAttention.Notice? {
         val core = session == CoreNotices.SESSION
@@ -78,7 +97,7 @@ data class HerdPushAlert(
         )
         val herdrSession = session ?: HerdrCommands.DEFAULT_SESSION
         return when (state) {
-            HerdrAgentStatus.BLOCKED -> HerdAttention.Notice.NeedsYou(agent, workspace?.ifBlank { null }, tab?.ifBlank { null }, since = ts.takeIf { it > 0 }?.times(1000), session = herdrSession)
+            HerdrAgentStatus.BLOCKED -> HerdAttention.Notice.NeedsYou(agent, workspace?.ifBlank { null }, tab?.ifBlank { null }, since = tsMs?.takeIf { it > 0 } ?: ts.takeIf { it > 0 }?.times(1000), session = herdrSession)
             HerdrAgentStatus.DONE -> HerdAttention.Notice.Finished(agent, workspace?.ifBlank { null }, tab?.ifBlank { null }, session = herdrSession)
             else -> null
         }
@@ -87,6 +106,9 @@ data class HerdPushAlert(
     companion object {
         const val VERSION = 1
         const val EVENT = "pane.agent_status_changed"
+
+        /** The `state` of a push that says a block was answered elsewhere: the phone takes that terminal's "Needs you" down. */
+        const val CLEARED = "cleared"
 
         // Herdr pane ids and session names, as HerdApproval and HerdrSessions check them.
         // Pane ids repeat across sessions, so the alert's session travels with its pane.
@@ -106,14 +128,18 @@ data class HerdPushAlert(
 
         /** The alert in [content], or null when it is not a v1 alert this phone can act on. */
         fun parse(content: ByteArray): HerdPushAlert? {
-            val alert = runCatching { json.decodeFromString<HerdPushAlert>(content.decodeToString()) }.getOrNull() ?: return null
+            val text = content.decodeToString()
+            val decoded = runCatching { json.decodeFromString<HerdPushAlert>(text) }.getOrNull() ?: return null
+            val rawState = runCatching { (json.parseToJsonElement(text) as JsonObject)["state"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+            val alert = if (rawState == CLEARED) decoded.copy(cleared = true) else decoded
             // A core terminal's address may carry a machine (`box/t7`); a Herdr pane id may not.
             val core = alert.session == CoreNotices.SESSION
             val usable = alert.v == VERSION &&
                 alert.event == EVENT &&
                 alert.host.isNotBlank() &&
                 (if (core) CoreNotices.isAddress(alert.paneId) else ID.matches(alert.paneId)) &&
-                (alert.session == null || core || ID.matches(alert.session))
+                (alert.session == null || core || ID.matches(alert.session)) &&
+                (core || !alert.cleared) // the watcher clears herdr-core terminals only
             return alert.takeIf { usable }
         }
 
@@ -138,5 +164,17 @@ data class HerdPushAlert(
         }
 
         private fun shortName(name: String): String = if (HostConstants.isIpAddress(name)) name else name.substringBefore('.')
+    }
+}
+
+/** A clearing push's time: whole seconds, and milliseconds when the watcher sent them. */
+data class Clearing(val ts: Long, val tsMs: Long?) {
+    /** The later of two clearings of one pane: by milliseconds when both have them, else by seconds. */
+    fun newest(other: Clearing): Clearing = if (tsMs != null && other.tsMs != null) {
+        if (other.tsMs >= tsMs) other else this
+    } else if (other.ts >= ts) {
+        other
+    } else {
+        this
     }
 }

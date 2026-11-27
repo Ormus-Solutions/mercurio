@@ -269,7 +269,7 @@ class ConnectionNotifierHerdTest {
         assertEquals(host.getUri(), tap.data)
     }
 
-    private val coreMenu = "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to scratch/\n  3. No, and tell Claude what to do differently (esc)"
+    private val coreMenu = "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, but only in scratch/\n  3. No, and tell Claude what to do differently (esc)"
 
     private fun coreAgent(kind: NeedsYouKind) = HerdrAgentInfo(paneId = "t1", agent = "claude-code", agentStatus = HerdrAgentStatus.BLOCKED, core = CoreFacts(kind, turn = 4))
 
@@ -279,7 +279,7 @@ class ConnectionNotifierHerdTest {
 
         val posted = shadowOf(manager).allNotifications.single()
         // Ormus, 2026-11-26: the options 1, 2, 3, not only yes or no; each button picks its own.
-        assertEquals(listOf("1. Yes", "2. Yes, and always allow access to scratch/", "3. No, and tell Claude what to do differently (esc)"), posted.actions.map { it.title.toString() })
+        assertEquals(listOf("1. Yes", "2. Yes, but only in scratch/", "3. No, and tell Claude what to do differently (esc)"), posted.actions.map { it.title.toString() })
         posted.actions.forEachIndexed { i, action ->
             assertTrue("${action.title} asks for the unlock", action.isAuthenticationRequired)
             val pick = shadowOf(action.actionIntent).savedIntent

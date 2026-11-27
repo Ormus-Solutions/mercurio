@@ -120,7 +120,7 @@ class HerdPushNoticesTest {
     }
 
     @Test
-    fun aPaneThatBlocksAgainWhileItsNoticeShows_losesTheEarlierQuestionAtOnce_quietly_thenGetsTheNewOne() = runTest {
+    fun aPaneThatBlocksAgainWhileItsNoticeShows_losesTheEarlierQuestionAtOnce_soundsAsANewBlock_thenGetsTheNewOne() = runTest {
         // Approve carries no prompt check, so the notice must never show one prompt while the pane asks another.
         val second = CompletableDeferred<HerdPushTail.Read>()
         var calls = 0
@@ -137,7 +137,8 @@ class HerdPushNoticesTest {
 
         val shown = manager.activeNotifications.single()
         assertEquals("mercurio / build", bigText())
-        assertTrue("the repost alerted again", shown.notification.flags and android.app.Notification.FLAG_ONLY_ALERT_ONCE != 0)
+        // A new question is a new block: it sounds, though the earlier notice was still showing (Ormus, 2026-11-26).
+        assertEquals("the new block was silent", 0, shown.notification.flags and android.app.Notification.FLAG_ONLY_ALERT_ONCE)
         second.complete(HerdPushTail.Read.Text("Run rm -rf build?"))
         assertEquals("mercurio / build\n\nRun rm -rf build?", bigText())
     }
@@ -407,6 +408,35 @@ class HerdPushNoticesTest {
         assertEquals("mercurio / build", bigText())
         answer.complete(HerdPushTail.Read.Text("Run rm -rf build?"))
         assertEquals("mercurio / build\n\nRun rm -rf build?", bigText())
+    }
+
+    @Test
+    fun aNewBlockOnAPaneWhoseOldNoticeStillShows_isNotSilent_beforeItsPaneEndIsRead() = runTest {
+        showMonitorNotice(since = 1_500L, question = "Edit build.gradle?")
+        val answer = CompletableDeferred<HerdPushTail.Read>()
+        val slow = mock<HerdPushTail> { onBlocking { read(any(), any(), any()) } doSuspendableAnswer { answer.await() } }
+
+        assertTrue(notices(slow).post(context, alert(ts = 60).toByteArray()))
+
+        assertEquals(0, manager.activeNotifications.single().notification.flags and android.app.Notification.FLAG_ONLY_ALERT_ONCE)
+    }
+
+    @Test
+    fun theReadAfterANewBlocksPost_goesInQuietly_asAnUpdateOfThatBlock() = runTest {
+        showMonitorNotice(since = 1_500L, question = "Edit build.gradle?")
+        val answer = CompletableDeferred<HerdPushTail.Read>()
+        val slow = mock<HerdPushTail> { onBlocking { read(any(), any(), any()) } doSuspendableAnswer { answer.await() } }
+
+        assertTrue(notices(slow).post(context, alert(ts = 60).toByteArray()))
+        // The new block's own post sounded.
+        assertEquals(0, manager.activeNotifications.single().notification.flags and android.app.Notification.FLAG_ONLY_ALERT_ONCE)
+
+        answer.complete(HerdPushTail.Read.Text("Run rm -rf build?"))
+
+        // Its question goes in as an update of the same block: no second sound.
+        val shown = manager.activeNotifications.single().notification
+        assertEquals("mercurio / build\n\nRun rm -rf build?", shown.extras.getCharSequence("android.bigText").toString())
+        assertTrue(shown.flags and android.app.Notification.FLAG_ONLY_ALERT_ONCE != 0)
     }
 
     @Test

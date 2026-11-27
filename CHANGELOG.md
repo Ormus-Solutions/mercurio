@@ -33,6 +33,7 @@ The seals of one kintsugi pass, by pull request number. The entries below are up
 - Inbox: a console that is still connecting, or that runs nothing, no longer shuts out the Inbox's own login: the Inbox showed only "could not reach the host" until that console was signed in
 - Spaces: a console that is still connecting, or that has dropped, no longer shuts out the Spaces list's own login: the machine showed only "could not reach the host" until that console was signed in
 - Herdr terminal: a one-finger drag up or down always scrolls; the fast flick that switched workspace is gone (two fingers up or down still switch it), and the swipe hint names the two-finger moves
+- Notices: no option button grants a standing permission ("Yes, and don't ask again", "allow all edits during this session", "use auto mode"): the text stays in the notice and the option is picked in the terminal
 - Inbox and Spaces: the background login of a machine offers a key the host refused once, not once per saved login (five saved logins of one machine made five connections and five failed attempts for one refused key)
 - Inbox and Spaces: a login that failed to connect is tried again after a short wait (5 s, doubling to 30 s) instead of 30 s; a login the host refused still waits 30 s
 - Herdr terminal: a one-finger drag that leans up to 45 degrees from the vertical now sends its wheel notches to a program that asked for the mouse (a drag leaning more than about 27 degrees sent none, and a thumb often drags at that slant)
@@ -52,6 +53,13 @@ The seals of one kintsugi pass, by pull request number. The entries below are up
 - A pasted photo that is scaled down keeps its EXIF orientation: a sideways camera photo no longer arrives sideways
 - Removed the unused READ_MEDIA_IMAGES and READ_EXTERNAL_STORAGE permissions: the photo picker needs none
 - Key bar: a slow, short swipe from a key turns the page (a fifth of the bar is enough; it took half)
+- Push watcher: a core push that failed is sent again to the endpoints that failed (after 5, 15 and 45 s), while its alert still holds; a 4xx refusal is not
+- Push: a new question on a pane whose earlier notice still shows (answered elsewhere, never cleared) sounds again; only the same block's own update stays quiet
+- Push: the phone writes its push address into a host once herdr-core answers there, not only the old Herdr TUI (a herdr-core host got none since the TUI was removed)
+- Push watcher: it writes a state file (`~/.local/state/mercurio/push-watch.json`), `--check` exits non-zero when it is deaf or has no endpoints, and the unit starts it with `--core --hc` under a systemd watchdog the process feeds while its core thread makes progress (a stuck one is restarted; a deaf one shows in `--check`)
+- Push watcher: it writes a state file (`~/.local/state/mercurio/push-watch.json`), `--check` exits non-zero when it is deaf or has no endpoints, and the unit starts it with `--core --hc` under a systemd watchdog the process feeds itself (a deaf watcher shows in `--check`, it is not restarted)
+- Push watcher: it writes a state file (`~/.local/state/mercurio/push-watch.json`), `--check` exits non-zero when it is deaf or has no endpoints, and the unit starts it with `--core --hc` under a systemd watchdog fed only after a parsed heartbeat
+- Push: a block answered elsewhere takes its Needs you down: the watcher pushes `cleared` when a terminal it announced leaves blocked, and the phone cancels that terminal's notice (a second prompt in the same turn within 20 s now pushes too)
 
 ## [1.10.9][1.10.9]
 

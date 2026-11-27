@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s host/tests
 from __future__ import annotations
 
 import importlib.machinery
+import hashlib
 import importlib.util
 import json
 import os
@@ -448,6 +449,7 @@ class CoreWatchTest(unittest.TestCase):
                 "workspace_id",
                 "tab_id",
                 "ts",
+                "ts_ms",
             },
         )
 
@@ -569,18 +571,20 @@ class CoreWatchTest(unittest.TestCase):
             status_ev(4, "t1", "blocked"),
             turn_ev(5, "t1", 2, "blocked"),
         )
-        self.assertEqual([p["turn"] for p in self.posts], [1, 2])
+        self.timers.advance(pw.BLOCK_FLOOR + 1)  # the second block waits out the floor
+        self.assertEqual([(p["state"], p["turn"]) for p in self.posts], [("blocked", 1), ("cleared", 1), ("blocked", 2)])
 
-    def test_the_same_alert_of_the_same_turn_inside_the_debounce_pushes_once(self):
+    def test_a_second_prompt_of_the_same_turn_pushes_even_inside_the_debounce(self):
+        # The debounce key is each block, not each turn: Claude may ask twice in one turn.
         w = self.feed(snap(term(state="working")), status_ev(1, "t1", "blocked"), turn_ev(2, "t1", 1, "blocked"))
         # No turn event this time: the turn is still 1.
         w.consume(iter([status_ev(3, "t1", "working"), status_ev(4, "t1", "blocked")]))
-        self.timers.advance(2)
-        self.assertEqual(len(self.posts), 1)
-        self.timers.advance(21)
+        self.timers.advance(pw.BLOCK_FLOOR + 1)
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared", "blocked"])
+        self.assertEqual({p["turn"] for p in self.posts}, {1})
         w.consume(iter([status_ev(5, "t1", "working"), status_ev(6, "t1", "blocked")]))
-        self.timers.advance(2)
-        self.assertEqual(len(self.posts), 2)
+        self.timers.advance(pw.BLOCK_FLOOR + 1)
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared", "blocked", "cleared", "blocked"])
 
     def test_a_removed_terminal_forgets_its_pending_push(self):
         self.feed(snap(term(state="working")), status_ev(1, "t1", "done"), ev(2, "removed", "t1", {}))
@@ -766,6 +770,652 @@ class CoreWatchTest(unittest.TestCase):
         parser = pw.make_parser()
         self.assertFalse(parser.parse_args([]).core)
         self.assertTrue(parser.parse_args(["--core"]).core)
+
+    # -- a failed push is sent again
+
+    def flaky(self, *failures):
+        """A post that fails with each of [failures] in turn, then works; every call is kept."""
+        calls = []
+
+        def post(url, body):
+            calls.append((url, json.loads(body)))
+            if len(calls) <= len(failures):
+                raise failures[len(calls) - 1]
+            return 200
+
+        return calls, post
+
+    def retrying(self, post, **kw):
+        w = pw.CoreWatcher(
+            "box", self.endpoints, 20.0, post=post, clock=lambda: self.timers.now,
+            schedule=self.timers.schedule, sleep=lambda s: None, **kw,
+        )  # fmt: skip
+        self.last = w
+        return w
+
+    def block(self, w, address="t1", turn=1, seq=1):
+        w.consume(iter([status_ev(seq, address, "blocked", kind="permission"), turn_ev(seq + 1, address, turn, "blocked")]))
+
+    def test_a_push_that_fails_is_sent_again_after_a_pause(self):
+        calls, post = self.flaky(OSError("network is unreachable"))
+        w = self.retrying(post)
+        w.consume(iter([snap(term(state="working"))]))
+        self.block(w)
+        self.assertEqual(len(calls), 1)
+        self.timers.advance(pw.RETRY_DELAYS[0] - 0.5)
+        self.assertEqual(len(calls), 1)  # not before its pause
+        self.timers.advance(1.0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])  # the same message to the same endpoint
+        self.timers.advance(1000)
+        self.assertEqual(len(calls), 2)  # it worked: no third try
+
+    def test_an_alert_answered_during_the_pause_is_not_sent_again(self):
+        calls, post = self.flaky(OSError("down"))
+        w = self.retrying(post)
+        w.consume(iter([snap(term(state="working"))]))
+        self.block(w)
+        w.consume(iter([status_ev(5, "t1", "working")]))  # answered on the desktop
+        self.timers.advance(1000)
+        self.assertEqual([c[1]["state"] for c in calls], ["blocked", "cleared"])  # the block's retry is gone
+
+    def test_a_retry_of_an_older_block_is_not_sent_once_a_newer_turn_blocked(self):
+        calls, post = self.flaky(OSError("down"))
+        w = self.retrying(post)
+        w.consume(iter([snap(term(state="working"))]))
+        self.block(w, turn=1)
+        w.consume(iter([status_ev(5, "t1", "working")]))
+        self.block(w, turn=2, seq=6)
+        self.timers.advance(1000)
+        blocks = [c[1]["turn"] for c in calls if c[1]["state"] == "blocked"]
+        self.assertEqual(blocks, [1, 2])  # the second block went out, the first did not return
+
+    def test_the_tries_are_bounded(self):
+        calls, post = self.flaky(*[OSError("down")] * 50)
+        w = self.retrying(post)
+        w.consume(iter([snap(term(state="working"))]))
+        self.block(w)
+        for _ in range(10):  # each try schedules the next one: a pause at a time
+            self.timers.advance(1000)
+        self.assertEqual(len(calls), 1 + len(pw.RETRY_DELAYS))
+
+    def test_a_refusal_is_not_sent_again_but_a_server_error_is(self):
+        import urllib.error
+
+        def http(code):
+            return urllib.error.HTTPError("https://push.example/upAbc", code, "x", None, None)
+
+        for code, expected in ((403, 1), (404, 1), (500, 2), (503, 2), (429, 2)):
+            with self.subTest(code=code):
+                calls, post = self.flaky(http(code))
+                w = self.retrying(post)
+                w.consume(iter([snap(term(state="working"))]))
+                self.block(w)
+                self.timers.advance(1000)
+                self.assertEqual(len(calls), expected)
+
+    def test_only_a_network_failure_is_sent_again(self):
+        import http.client
+
+        for error, expected in (
+            (ValueError("bad url"), 1),
+            (http.client.InvalidURL("nonnumeric port"), 1),
+            (UnicodeEncodeError("ascii", "é", 0, 1, "no"), 1),
+            (TimeoutError("slow"), 2),
+            (ConnectionResetError("reset"), 2),
+            (http.client.RemoteDisconnected("closed"), 2),
+        ):
+            with self.subTest(error=type(error).__name__):
+                calls, post = self.flaky(error)
+                w = self.retrying(post)
+                w.consume(iter([snap(term(state="working"))]))
+                self.block(w)
+                self.timers.advance(1000)
+                self.assertEqual(len(calls), expected)
+
+    def test_the_log_never_prints_an_errors_message(self):
+        # An error's text can carry the URL, whose last part is the phone's topic (a write capability).
+        lines = []
+        calls, post = self.flaky(OSError("https://push.example/upSECRETTOPIC refused"))
+        w = self.retrying(post)
+        w.consume(iter([snap(term(state="working"))]))
+        with mock.patch.object(pw, "log", lines.append):
+            self.block(w)
+        self.assertTrue(any("failed" in line for line in lines))
+        self.assertNotIn("SECRETTOPIC", " ".join(lines))
+
+    def test_only_the_endpoint_that_failed_is_tried_again(self):
+        Path(self.endpoints).write_text("https://a.example/upA\nhttps://b.example/upB\n")
+        calls = []
+
+        def post(url, body):
+            calls.append(url)
+            if url.startswith("https://b.") and calls.count(url) == 1:
+                raise OSError("down")
+            return 200
+
+        w = self.retrying(post)
+        w.consume(iter([snap(term(state="working"))]))
+        self.block(w)
+        self.timers.advance(1000)
+        self.assertEqual(calls, ["https://a.example/upA", "https://b.example/upB", "https://b.example/upB"])
+
+    def test_an_endpoint_removed_during_the_pause_is_not_tried_again(self):
+        calls, post = self.flaky(OSError("down"))
+        w = self.retrying(post)
+        w.consume(iter([snap(term(state="working"))]))
+        self.block(w)
+        Path(self.endpoints).write_text("")
+        self.timers.advance(1000)
+        self.assertEqual(len(calls), 1)
+
+    def test_the_queue_is_bounded(self):
+        calls, post = self.flaky(*[OSError("down")] * 500)
+        w = self.retrying(post)
+        count = pw.RETRY_MAX + 5
+        w.consume(iter([snap(*[term(address=f"t{i}", state="working") for i in range(count)])]))
+        for i in range(count):
+            self.block(w, address=f"t{i}", seq=1 + 2 * i)
+        self.assertEqual(len(calls), count)
+        self.assertEqual(w.retries, pw.RETRY_MAX)  # the rest were dropped, and said so
+    # -- an answered question clears its notice
+
+    def blocked_and_pushed(self, **kw):
+        w = self.feed(snap(term(state="working", **kw)), status_ev(1, "t1", "blocked", kind="permission"), turn_ev(2, "t1", 1, "blocked"))
+        self.assertEqual([p["state"] for p in self.posts], ["blocked"])
+        return w
+
+    def test_a_block_answered_elsewhere_pushes_cleared(self):
+        w = self.blocked_and_pushed()
+        w.consume(iter([status_ev(3, "t1", "working")]))
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared"])
+        cleared = self.posts[1]
+        self.assertEqual((cleared["pane_id"], cleared["session"], cleared["turn"], cleared["kind"]), ("t1", "@core", 1, None))
+        self.assertEqual(set(cleared), set(self.posts[0]))  # the same fields, ids and labels only
+        self.assertNotIn("SECRET", json.dumps(cleared))
+
+    def test_a_block_that_ends_by_finishing_still_clears_a_notice_the_finish_may_not_replace(self):
+        # A finish somebody looked at pushes nothing, and the phone's Needs you would stay.
+        w = self.blocked_and_pushed(labels={"herdr.seen": "9"})
+        w.consume(iter([status_ev(3, "t1", "idle"), turn_ev(4, "t1", 1, "idle")]))
+        self.timers.advance(10)
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared"])
+
+    def test_error_answered_clears_too_and_blocked_to_error_does_not(self):
+        w = self.feed(snap(term(state="working")), status_ev(1, "t1", "error"), turn_ev(2, "t1", 1, "error"))
+        w.consume(iter([status_ev(3, "t1", "blocked", kind="permission")]))
+        self.assertEqual([p["state"] for p in self.posts], ["blocked"])  # still needs you: nothing to clear
+        w.consume(iter([status_ev(4, "t1", "working")]))
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared"])
+
+    def test_a_block_that_never_went_out_clears_nothing(self):
+        w = self.watcher()
+        w.consume(iter([snap(term(state="working")), status_ev(1, "t1", "blocked"), status_ev(2, "t1", "working")]))
+        self.timers.advance(5)
+        self.assertEqual(self.posts, [])
+
+    def test_a_block_there_at_start_is_not_ours_to_clear(self):
+        w = self.feed(snap(term(state="blocked", kind="permission", turn=3)))
+        w.consume(iter([status_ev(1, "t1", "working")]))
+        self.timers.advance(10)
+        self.assertEqual(self.posts, [])
+
+    def test_a_helper_and_a_remote_terminal_never_push_cleared(self):
+        helper = term("t2", state="working", parent="t1")
+        w = self.feed(snap(term("t1", state="idle"), helper), status_ev(1, "t2", "blocked"), turn_ev(2, "t2", 1, "blocked"))
+        w.consume(iter([status_ev(3, "t2", "working"), ev(4, "created", "box2/t7", term("box2/t7", state="blocked"))]))
+        w.consume(iter([status_ev(5, "box2/t7", "working")]))
+        self.timers.advance(30)
+        self.assertEqual(self.posts, [])
+
+    def test_cleared_is_sent_once_per_block(self):
+        w = self.blocked_and_pushed()
+        w.consume(iter([status_ev(3, "t1", "working"), status_ev(4, "t1", "working"), status_ev(5, "t1", "idle")]))
+        self.timers.advance(10)
+        self.assertEqual([p["state"] for p in self.posts].count("cleared"), 1)
+
+    def test_a_removed_terminal_is_forgotten_and_a_new_one_of_that_address_starts_clean(self):
+        w = self.blocked_and_pushed()
+        w.consume(iter([ev(3, "removed", "t1", {}), ev(4, "created", "t1", term(state="working")), status_ev(5, "t1", "idle")]))
+        self.timers.advance(10)
+        # The closed terminal's notice came down once; the new terminal of that address announced nothing to clear.
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared"])
+
+    def test_a_missed_snapshot_that_shows_the_block_answered_clears_it(self):
+        w = self.blocked_and_pushed()
+        w.consume(iter([missed(9, term(state="working", turn=1))]))
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared"])
+
+    # -- a failed clearing is sent again, like any push
+
+    def cleared_fails(self, times=1):
+        """A post that works for everything but the first [times] `cleared` bodies; every call is kept."""
+        calls = []
+
+        def post(url, body):
+            msg = json.loads(body)
+            calls.append(msg)
+            if msg["state"] == "cleared" and sum(c["state"] == "cleared" for c in calls) <= times:
+                raise OSError("down")
+            return 200
+
+        return calls, post
+
+    def test_a_failed_cleared_is_sent_again(self):
+        calls, post = self.cleared_fails()
+        w = self.retrying(post)
+        w.consume(iter([snap(term(state="working"))]))
+        self.block(w)
+        w.consume(iter([status_ev(5, "t1", "working")]))
+        self.assertEqual([c["state"] for c in calls], ["blocked", "cleared"])
+        self.timers.advance(pw.RETRY_DELAYS[0] + 1)
+        self.assertEqual([c["state"] for c in calls], ["blocked", "cleared", "cleared"])
+        self.timers.advance(1000)
+        self.assertEqual(len(calls), 3)  # it worked: no fourth
+
+    def test_a_failed_cleared_is_not_sent_again_once_the_terminal_blocked_again(self):
+        calls, post = self.cleared_fails()
+        w = self.retrying(post)
+        w.consume(iter([snap(term(state="working"))]))
+        self.block(w)
+        w.consume(iter([status_ev(5, "t1", "working")]))
+        self.block(w, turn=2, seq=6)  # a newer block: the old clearing would take its notice down
+        self.timers.advance(1000)
+        self.assertEqual([c["state"] for c in calls], ["blocked", "cleared", "blocked"])
+
+    def test_a_failed_cleared_is_still_sent_again_when_the_terminal_is_gone(self):
+        calls, post = self.cleared_fails()
+        w = self.retrying(post)
+        w.consume(iter([snap(term(state="working"))]))
+        self.block(w)
+        w.consume(iter([status_ev(5, "t1", "working"), ev(6, "removed", "t1", {})]))
+        self.timers.advance(pw.RETRY_DELAYS[0] + 1)
+        self.assertEqual([c["state"] for c in calls], ["blocked", "cleared", "cleared"])
+
+    # -- a flapping terminal cannot push without limit, and a closed one clears its notice
+
+    def test_a_terminal_that_flaps_cannot_push_without_limit(self):
+        w = self.feed(snap(term(state="working")))
+        seq = 1
+        for _ in range(5):  # blocked and answered, five times in ten seconds
+            w.consume(iter([status_ev(seq, "t1", "blocked", kind="permission"), turn_ev(seq + 1, "t1", 1, "blocked")]))
+            w.consume(iter([status_ev(seq + 2, "t1", "working")]))
+            seq += 3
+            self.timers.advance(2)
+        self.timers.advance(30)
+        # One block per floor at most, and a clearing only for a block that went out.
+        self.assertLessEqual(len([p for p in self.posts if p["state"] == "blocked"]), 10 / pw.BLOCK_FLOOR + 1)
+        self.assertLessEqual(len(self.posts), 2 * (10 / pw.BLOCK_FLOOR + 1))
+        self.assertEqual([p["state"] for p in self.posts].count("blocked"), [p["state"] for p in self.posts].count("cleared"))
+
+    def test_a_second_block_inside_the_floor_is_not_lost_while_it_still_waits(self):
+        w = self.blocked_and_pushed()
+        w.consume(iter([status_ev(3, "t1", "working"), status_ev(4, "t1", "blocked", kind="question"), turn_ev(5, "t1", 1, "blocked")]))
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared"])  # held, not dropped
+        self.timers.advance(pw.BLOCK_FLOOR + 1)
+        self.assertEqual([(p["state"], p["kind"]) for p in self.posts], [("blocked", "permission"), ("cleared", None), ("blocked", "question")])
+
+    def test_a_held_block_answered_before_the_floor_ends_pushes_nothing(self):
+        w = self.blocked_and_pushed()
+        w.consume(iter([status_ev(3, "t1", "working"), status_ev(4, "t1", "blocked"), status_ev(5, "t1", "working")]))
+        self.timers.advance(30)
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared"])
+
+    def test_a_closed_terminal_clears_the_notice_of_its_announced_block(self):
+        w = self.blocked_and_pushed()
+        w.consume(iter([ev(3, "removed", "t1", {})]))
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared"])
+        self.assertEqual(self.posts[1]["pane_id"], "t1")
+
+    def test_a_terminal_gone_from_a_fresh_snapshot_clears_it_too(self):
+        w = self.blocked_and_pushed()
+        w.consume(iter([missed(9)]))
+        self.assertEqual([p["state"] for p in self.posts], ["blocked", "cleared"])
+
+    def test_a_closed_terminal_with_no_announced_block_clears_nothing(self):
+        w = self.feed(snap(term(state="working")))
+        w.consume(iter([ev(1, "removed", "t1", {})]))
+        self.assertEqual(self.posts, [])
+
+    def test_a_push_carries_its_time_in_milliseconds_too(self):
+        with mock.patch.object(pw.time, "time", lambda: 1795751260.123):
+            w = self.blocked_and_pushed()
+        self.assertEqual((self.posts[0]["ts"], self.posts[0]["ts_ms"]), (1795751260, 1795751260123))
+
+    def test_a_block_after_a_clearing_is_strictly_newer_in_milliseconds(self):
+        # Both in the same millisecond of the same second: the phone must still tell which came last.
+        with mock.patch.object(pw.time, "time", lambda: 1795751260.5):
+            w = self.blocked_and_pushed()
+            w.consume(iter([status_ev(3, "t1", "working")]))
+            self.timers.advance(pw.BLOCK_FLOOR + 1)
+            w.consume(iter([status_ev(4, "t1", "blocked", kind="permission"), turn_ev(5, "t1", 2, "blocked")]))
+            self.timers.advance(pw.BLOCK_FLOOR + 1)
+        states = [(p["state"], p["ts"], p["ts_ms"]) for p in self.posts]
+        self.assertEqual([s[0] for s in states], ["blocked", "cleared", "blocked"])
+        self.assertEqual({s[1] for s in states}, {1795751260})
+        self.assertLess(states[1][2], states[2][2])
+
+    def test_a_clock_stepped_back_never_lowers_a_terminals_times(self):
+        now = [1000.5]
+        with mock.patch.object(pw.time, "time", lambda: now[0]):
+            w = self.blocked_and_pushed()
+            now[0] = 1000.6
+            w.consume(iter([status_ev(3, "t1", "working")]))
+            now[0] = 900.0  # the clock steps back
+            self.timers.advance(pw.BLOCK_FLOOR + 1)
+            w.consume(iter([status_ev(4, "t1", "blocked", kind="permission"), turn_ev(5, "t1", 2, "blocked")]))
+            self.timers.advance(pw.BLOCK_FLOOR + 1)
+            now[0] = 900.2
+            w.consume(iter([status_ev(6, "t1", "working")]))
+        times = [(p["state"], p["ts_ms"]) for p in self.posts]
+        self.assertEqual([t[0] for t in times], ["blocked", "cleared", "blocked", "cleared"])
+        self.assertLess(times[1][1], times[2][1])  # the new block is after the clearing before it
+        self.assertLessEqual(times[2][1], times[3][1])  # and a later clearing is not before the block it clears
+        self.assertGreaterEqual(times[3][1], times[1][1])
+
+
+class HealthTest(unittest.TestCase):
+    """The watcher says how it is: a state file, a check that fails when it is deaf, a systemd watchdog."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.endpoints = os.path.join(self.tmp.name, "push-endpoints")
+        Path(self.endpoints).write_text("https://push.example/upAbc\n")
+        self.state_path = os.path.join(self.tmp.name, "state", "push-watch.json")
+        self.now = 10_000.0
+        self.timers = Timers()
+        self.posts = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def state(self, mode="core"):
+        return pw.State(self.state_path, mode=mode, wall=lambda: self.now)
+
+    def watcher(self, state=None, post=None):
+        return pw.CoreWatcher(
+            "box", self.endpoints, 20.0,
+            post=post or (lambda url, body: self.posts.append(body) or 200),
+            schedule=self.timers.schedule, sleep=lambda s: None, clock=lambda: self.now,
+            state=state, wall=lambda: self.now,
+        )  # fmt: skip
+
+    def written(self):
+        return json.loads(Path(self.state_path).read_text())
+
+    def test_the_state_file_says_who_runs_and_what_it_saw(self):
+        w = self.watcher(state=self.state())
+        w.consume(iter([snap(term("t1", "working"), term("t2")), HEARTBEAT]))
+        got = self.written()
+        self.assertEqual(got["sha256"], hashlib.sha256(SCRIPT.read_bytes()).hexdigest())
+        self.assertEqual((got["mode"], got["terminals"], got["endpoints"]), ("core", 2, 1))
+        self.assertEqual((got["last_snapshot_at"], got["last_hc_line_at"], got["updated"]), (self.now, self.now, self.now))
+        self.assertEqual(os.stat(self.state_path).st_mode & 0o777, 0o600)
+        self.assertNotIn("push.example", json.dumps(got))  # an endpoint URL is a write capability: never in the file
+
+    def test_the_last_push_result_is_kept_and_a_failure_too(self):
+        w = self.watcher(state=self.state())
+        w.consume(iter([snap(term("t1", "working")), status_ev(1, "t1", "blocked"), turn_ev(2, "t1", 1, "blocked")]))
+        self.assertEqual(self.written()["last_post"], {"at": self.now, "ok": True, "detail": "200"})
+
+        def refuse(url, body):
+            raise OSError("no route")
+
+        w = self.watcher(state=self.state(), post=refuse)
+        w.consume(iter([snap(term("t1", "working")), status_ev(1, "t1", "blocked"), turn_ev(2, "t1", 1, "blocked")]))
+        self.assertEqual(self.written()["last_post"], {"at": self.now, "ok": False, "detail": "OSError"})
+
+    def test_a_wrong_hc_path_is_written_down_and_the_check_calls_it_deaf(self):
+        st = self.state()
+        w = self.watcher(state=st)
+
+        def spawn():
+            if self.now > 10_000.0 + pw.DEAF_AFTER + 5:
+                raise KeyboardInterrupt
+            self.now += 30
+            raise FileNotFoundError(2, "No such file or directory: '/nowhere/hc'")
+
+        w.spawn = spawn
+        with self.assertRaises(KeyboardInterrupt):
+            w.run()
+        got = self.written()
+        self.assertIn("FileNotFoundError", got["last_error"])
+        code, line = pw.check_state(got, self.now)
+        self.assertNotEqual(code, 0)
+        self.assertIn("deaf", line)
+
+    def healthy(self, **over):
+        got = {
+            "sha256": "x", "mode": "core", "terminals": 3, "endpoints": 1, "last_error": None,
+            "last_snapshot_at": self.now - 100, "last_hc_line_at": self.now - 5, "updated": self.now - 5,
+            "last_post": None,
+        }  # fmt: skip
+        got.update(over)
+        return got
+
+    def test_the_check_passes_for_a_watcher_that_hears_and_has_endpoints(self):
+        self.assertEqual(pw.check_state(self.healthy(), self.now)[0], 0)
+
+    def test_the_check_fails_when_the_stream_went_quiet(self):
+        late = self.now - pw.DEAF_AFTER - 1
+        for fields in ({"last_hc_line_at": late}, {"last_hc_line_at": None}):
+            with self.subTest(fields=fields):
+                code, line = pw.check_state(self.healthy(**fields), self.now)
+                self.assertNotEqual(code, 0)
+                self.assertIn("deaf", line)
+
+    def test_the_check_fails_with_no_endpoints_or_no_snapshot_or_no_state(self):
+        self.assertNotEqual(pw.check_state(self.healthy(endpoints=0), self.now)[0], 0)
+        self.assertNotEqual(pw.check_state(self.healthy(last_snapshot_at=None), self.now)[0], 0)
+        self.assertNotEqual(pw.check_state(None, self.now)[0], 0)
+
+    def test_the_check_fails_when_the_state_itself_is_old(self):
+        old = self.now - pw.STATE_STALE - 1
+        code, line = pw.check_state(self.healthy(updated=old), self.now)
+        self.assertNotEqual(code, 0)
+        self.assertIn("not running", line)
+
+    def test_check_reads_the_state_file_and_exits_with_the_verdict(self):
+        st = self.state()
+        w = self.watcher(state=st)
+        w.consume(iter([snap(term("t1", "working")), HEARTBEAT]))
+        with mock.patch.object(pw.time, "time", lambda: self.now):
+            self.assertEqual(pw.main(["--check", "--state", self.state_path]), 0)
+            self.now += pw.STATE_STALE + 1
+            self.assertNotEqual(pw.main(["--check", "--state", self.state_path]), 0)
+        self.assertNotEqual(pw.main(["--check", "--state", os.path.join(self.tmp.name, "missing.json")]), 0)
+
+    def heart(self):
+        path = os.path.join(self.tmp.name, "notify.sock")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.bind(path)
+        sock.setblocking(False)
+        self.addCleanup(sock.close)
+        env = {"NOTIFY_SOCKET": path, "WATCHDOG_USEC": "90000000"}
+        ticks = iter(range(0, 10_000, 10))
+        return sock, pw.Heart(env=env, clock=lambda: next(ticks))
+
+    def pings(self, sock):
+        got = []
+        while True:
+            try:
+                got.append(sock.recv(64))
+            except BlockingIOError:
+                return got
+
+    class Stops:
+        """An event that says "keep going" [times] times, then "stop"."""
+
+        def __init__(self, times):
+            self.left = times
+
+        def wait(self, seconds):
+            self.left -= 1
+            return self.left < 0
+
+    def test_the_process_feeds_the_watchdog_whatever_hc_does(self):
+        # Deafness is for --check and the state file to say: a restart of the whole process (the TUI watchers too)
+        # loses the blocks it knows, and a deaf core watcher restarted is deaf again.
+        sock, heart = self.heart()
+        heart.pulse(self.Stops(2))
+        self.assertEqual(self.pings(sock), [b"WATCHDOG=1"] * 3)
+
+    def test_hc_lines_do_not_decide_the_watchdog(self):
+        sock, heart = self.heart()
+        w = self.watcher(state=self.state())
+        w.consume(iter(["not json", HEARTBEAT]))
+        self.assertEqual(self.pings(sock), [])
+
+    def test_the_watchdog_is_fed_at_most_every_few_seconds(self):
+        sock, heart = self.heart()
+        heart.clock = lambda: 100.0
+        heart.beat()
+        heart.beat()
+        self.assertEqual(len(self.pings(sock)), 1)
+
+    def test_no_notify_socket_means_no_pings_and_no_crash(self):
+        pw.Heart(env={}, clock=lambda: self.now).pulse(self.Stops(2))
+
+    def test_the_unit_file_starts_core_with_its_hc_and_a_watchdog_longer_than_the_heartbeat(self):
+        unit = (SCRIPT.parent / "mercurio-push-watch.service").read_text()
+        self.assertIn("ExecStart=%h/.local/bin/mercurio-push-watch --core --hc %h/.local/bin/hc", unit)
+        self.assertIn("NotifyAccess=main", unit)
+        watchdog = int(next(l for l in unit.splitlines() if l.startswith("WatchdogSec=")).split("=")[1])
+        self.assertGreater(watchdog, 3 * pw.PULSE_EVERY)  # the process pings every PULSE_EVERY seconds
+
+    def test_an_endpoints_path_that_cannot_be_read_is_no_endpoints_not_a_crash(self):
+        os.mkdir(os.path.join(self.tmp.name, "dir"))
+        self.assertEqual(pw.read_endpoints(os.path.join(self.tmp.name, "dir")), [])
+        bad = os.path.join(self.tmp.name, "bad")
+        Path(bad).write_bytes(b"https://a.example/\xff\xfe\n")
+        self.assertEqual(pw.read_endpoints(bad), [])
+        with mock.patch("builtins.open", side_effect=PermissionError("no")):
+            self.assertEqual(pw.read_endpoints(self.endpoints), [])
+
+    def test_the_core_watcher_lives_on_with_a_directory_for_endpoints(self):
+        self.endpoints = os.path.join(self.tmp.name, "a-directory")
+        os.mkdir(self.endpoints)
+        w = self.watcher(state=self.state())
+        w.spawn = iter([iter([snap(term("t1", "working")), HEARTBEAT]), iter([])]).__next__
+        calls = []
+
+        def stop(seconds):
+            calls.append(seconds)
+            if len(calls) > 1:
+                raise KeyboardInterrupt
+
+        w.sleep = stop
+        with self.assertRaises(KeyboardInterrupt):  # only the test's own stop ends it
+            w.run()
+        self.assertEqual(self.written()["endpoints"], 0)
+
+    def test_a_state_that_fails_to_update_never_stops_the_stream(self):
+        st = self.state()
+        st.update = mock.Mock(side_effect=RuntimeError("disk"))
+        w = self.watcher(state=st)
+        w.consume(iter([snap(term("t1", "working")), HEARTBEAT, status_ev(1, "t1", "blocked"), turn_ev(2, "t1", 1, "blocked")]))
+        self.assertEqual(len(self.posts), 1)
+
+    def test_the_death_of_the_core_thread_ends_the_process_non_zero(self):
+        class Dying:
+            def run(self):
+                raise RuntimeError("boom")
+
+        ended = []
+        pw.run_core(Dying(), ended.append)
+        self.assertEqual(ended, [1])
+
+    def test_check_says_which_state_file_it_looked_for(self):
+        import contextlib
+        import io
+
+        missing = os.path.join(self.tmp.name, "nowhere", "push-watch.json")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = pw.main(["--check", "--state", missing])
+        self.assertNotEqual(code, 0)
+        self.assertIn(missing, out.getvalue())
+
+    def test_a_bad_endpoint_line_is_skipped_and_counted_not_fatal(self):
+        Path(self.endpoints).write_text("http://[bad\n# a comment\nhttps://push.example/upAbc\nhttp://[also\n")
+        self.assertEqual(pw.read_endpoints(self.endpoints), ["https://push.example/upAbc"])
+        w = self.watcher(state=self.state())
+        w.consume(iter([snap(term("t1", "working")), status_ev(1, "t1", "blocked"), turn_ev(2, "t1", 1, "blocked")]))
+        self.assertEqual(len(self.posts), 1)  # the good endpoint still gets the alert
+        got = self.written()
+        self.assertEqual((got["endpoints"], got["endpoint_errors"]), (1, 2))
+
+    def test_a_core_thread_that_makes_no_progress_is_not_fresh(self):
+        w = self.watcher()
+        self.assertTrue(w.fresh())
+        self.now += pw.PROGRESS_FRESH + 1
+        self.assertFalse(w.fresh())
+        w.consume(iter(["not json"]))  # any line read is progress
+        self.assertTrue(w.fresh())
+
+    def test_each_line_read_after_a_quiet_spell_is_progress(self):
+        stamps = []
+        w = self.watcher(post=lambda url, body: stamps.append(w.fresh()) or 200)
+        w.consume(iter([snap(term("t1", "working")), status_ev(1, "t1", "blocked"), turn_ev(2, "t1", 1, "blocked")]))
+        self.now += pw.PROGRESS_FRESH + 1
+        self.assertFalse(w.fresh())
+        w.consume(iter([status_ev(3, "t1", "working"), status_ev(4, "t1", "blocked"), turn_ev(5, "t1", 2, "blocked")]))
+        self.assertTrue(w.fresh())
+
+    def test_a_failing_hc_retried_with_backoff_is_alive(self):
+        w = self.watcher()
+        rounds = []
+
+        def spawn():
+            rounds.append(1)
+            if len(rounds) > 2:
+                raise KeyboardInterrupt
+            self.now += pw.PROGRESS_FRESH - 5
+            raise OSError("down")
+
+        w.spawn = spawn
+        with self.assertRaises(KeyboardInterrupt):
+            w.run()
+        self.assertTrue(w.fresh())  # a failing hc, retried with backoff, is alive
+
+    def test_the_watchdog_is_fed_only_while_the_core_thread_is_fresh(self):
+        path = os.path.join(self.tmp.name, "n2.sock")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.bind(path)
+        sock.setblocking(False)
+        self.addCleanup(sock.close)
+        fresh = [True, True, False, False, True]
+        ticks = iter(range(0, 10_000, 10))
+        heart = pw.Heart(
+            env={"NOTIFY_SOCKET": path, "WATCHDOG_USEC": "90000000"}, clock=lambda: next(ticks), alive=lambda: fresh.pop(0)
+        )
+        heart.pulse(self.Stops(4))
+        self.assertEqual(self.pings(sock), [b"WATCHDOG=1"] * 3)
+
+    def test_check_names_the_path_when_the_state_is_not_an_object(self):
+        import contextlib
+        import io
+
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        Path(self.state_path).write_text("[1, 2]")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = pw.main(["--check", "--state", self.state_path])
+        self.assertNotEqual(code, 0)
+        self.assertIn(self.state_path, out.getvalue())
+
+    def test_check_survives_a_corrupt_deeply_nested_state_file(self):
+        import contextlib
+        import io
+
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        Path(self.state_path).write_text("[" * 200_000 + "]" * 200_000)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = pw.main(["--check", "--state", self.state_path])
+        self.assertEqual(code, 2)
+        self.assertIn("not running", out.getvalue())
+        self.assertIn(self.state_path, out.getvalue())
 
 
 if __name__ == "__main__":

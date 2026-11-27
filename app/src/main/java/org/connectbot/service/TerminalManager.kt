@@ -50,10 +50,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.connectbot.R
 import org.connectbot.data.ColorSchemeRepository
 import org.connectbot.data.HostRepository
@@ -87,6 +85,8 @@ import solutions.ormus.logos.herd.HerdrConsole
 import solutions.ormus.logos.herd.HerdrConsoleCache
 import solutions.ormus.logos.herd.HerdrOpen
 import solutions.ormus.logos.push.PushEndpoints
+import solutions.ormus.logos.push.PushSyncGate
+import solutions.ormus.logos.push.PushSyncRuns
 import timber.log.Timber
 import java.io.IOException
 import java.lang.ref.WeakReference
@@ -190,6 +190,7 @@ class TerminalManager :
 
     @Inject
     internal lateinit var pushEndpoints: PushEndpoints
+    internal val pushSyncs = PushSyncRuns()
 
     @Inject
     internal lateinit var herdrConsoles: HerdrConsoleCache
@@ -633,6 +634,9 @@ class TerminalManager :
         synchronized(_bridges) {
             // remove this bridge from our list
             _bridges.remove(bridge)
+            // The endpoint-change collector lists bridges and then starts runs: one for a bridge removed in between would wait
+            // for ever, so a removed bridge is forgotten for good.
+            pushSyncs.forget(bridge)
 
             // An extra console of the host is not in the maps: leave the host's first console there.
             if (hostBridgeMap[bridge.host]?.get() === bridge) hostBridgeMap.remove(bridge.host)
@@ -1316,16 +1320,20 @@ class TerminalManager :
     }
 
     /**
-     * Write this phone's push endpoint into [bridge]'s host once Herdr answers there
-     * (a host without Herdr never pushes), over an exec channel beside the PTY.
+     * Write this phone's push endpoint into [bridge]'s host once Herdr answers there, by its TUI snapshot or a
+     * herdr-core read (a host without Herdr never pushes), over an exec channel beside the PTY.
      */
     private fun syncPushEndpoint(bridge: TerminalBridge) {
         val herd = bridge.herd ?: return
-        scope.launch(dispatchers.io) {
-            withTimeoutOrNull(PUSH_SYNC_WAIT_MS) { herd.snapshot.first { it != null } } ?: return@launch
-            val ssh = (bridge.transport as? SSH)?.takeIf { it.isConnected() } ?: return@launch
-            if (pushEndpoints.endpoint.value == null && pushEndpoints.previous == null) return@launch
-            if (pushEndpoints.syncTo(bridge.host.nickname, ssh::execDetailed)) usageTracker.log(UsageActions.PUSH_HOST_SYNCED)
+        // No time limit: it waits as long as the connection lives (a herdr-core read may come late, or the setting be
+        // turned on later), and ends with it ([onSessionClosed]) or with the next connection of that bridge.
+        pushSyncs.start(bridge, scope) {
+            withContext(dispatchers.io) {
+                PushSyncGate.waitForHerdr(herd.snapshot, herd.coreRead)
+                val ssh = (bridge.transport as? SSH)?.takeIf { it.isConnected() } ?: return@withContext
+                if (pushEndpoints.endpoint.value == null && pushEndpoints.previous == null) return@withContext
+                if (pushEndpoints.syncTo(bridge.host.nickname, ssh::execDetailed)) usageTracker.log(UsageActions.PUSH_HOST_SYNCED)
+            }
         }
     }
 
@@ -1335,6 +1343,7 @@ class TerminalManager :
     }
 
     internal fun onSessionClosed(bridge: TerminalBridge, reason: DisconnectReason) {
+        pushSyncs.stop(bridge)
         if (::usageTracker.isInitialized) usageTracker.sessionClosed(bridge, bridge.runsHerdr, reason.name)
         if (::sunSync.isInitialized) sunSync.onSessionClosed(bridge)
     }
@@ -1357,9 +1366,6 @@ class TerminalManager :
         const val TAG = "CB.TerminalManager"
 
         const val VIBRATE_DURATION: Long = 30
-
-        // How long a new session may take to show it runs Herdr before its push endpoint is skipped.
-        private const val PUSH_SYNC_WAIT_MS = 60_000L
 
         // Must match AUTH_VALIDITY_DURATION_SECONDS in BiometricKeyManager
         const val BIOMETRIC_AUTH_VALIDITY_SECONDS = 30

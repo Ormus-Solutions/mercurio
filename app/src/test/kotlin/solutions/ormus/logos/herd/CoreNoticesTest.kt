@@ -460,7 +460,7 @@ class CoreNoticesTest {
     // One button per option on a core Needs you (Ormus, 2026-11-26: "Needs you: full question"; the options 1, 2, 3,
     // not only yes or no), each held to the exact menu the notice showed.
 
-    private val menu = "Bash command\n\n  touch a.txt\n\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to scratch/\n  3. No, and tell Claude what to do differently (esc)\n\nEsc to cancel"
+    private val menu = "Bash command\n\n  touch a.txt\n\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, but only in scratch/\n  3. No, and tell Claude what to do differently (esc)\n\nEsc to cancel"
     private val question = AgentState.NeedsYou(NeedsYouKind.QUESTION)
 
     private fun info(a: Agent) = CoreNotices.snapshot(listOf(a)).agents.single()
@@ -468,7 +468,7 @@ class CoreNoticesTest {
     @Test
     fun `option picks show for a menu of a claude agent with a turn, up to three, never free text`() {
         val ask = HerdApproval.ask(menu)!!
-        assertEquals(listOf("1. Yes", "2. Yes, and always allow access to scratch/", "3. No, and tell Claude what to do differently (esc)"), CoreNotices.optionPicks(info(agent(state = permission)), ask))
+        assertEquals(listOf("1. Yes", "2. Yes, but only in scratch/", "3. No, and tell Claude what to do differently (esc)"), CoreNotices.optionPicks(info(agent(state = permission)), ask))
         val picks = HerdApproval.ask("Which store?\n❯ 1. Files\n  2. Database\n  3. Type something.\n  4. Chat about this")!!
         assertEquals(listOf("1. Files", "2. Database"), CoreNotices.optionPicks(info(agent(state = question)), picks))
         // Four answers do not fit a notice's three buttons.
@@ -537,7 +537,8 @@ class CoreNoticesTest {
     @Test
     fun `free text gets no button, its number sends nothing, and a cursor on it means no buttons`() {
         val plan = HerdApproval.ask("Would you like to proceed?\n❯ 1. Yes, and use auto mode\n  2. Yes, manually approve edits\n  3. Tell Claude what to change")!!
-        assertEquals(listOf("1. Yes, and use auto mode", "2. Yes, manually approve edits"), CoreNotices.optionPicks(info(agent(state = permission)), plan))
+        // "Yes, and use auto mode" grants more than this plan: no button (Ormus, 2026-11-26).
+        assertEquals(listOf("2. Yes, manually approve edits"), CoreNotices.optionPicks(info(agent(state = permission)), plan))
         val onFree = HerdApproval.ask("Which store?\n  1. Files\n  2. Database\n❯ 3. Type something.")!!
         assertNull(CoreNotices.optionPicks(info(agent(state = question)), onFree))
         val screen = "Which store?\n❯ 1. Files\n  2. Database\n  3. Type something."

@@ -55,6 +55,28 @@ object CoreNotices {
     private val FREE_TEXT = Regex("""^\d+\.\s+$FREE\b""", RegexOption.IGNORE_CASE)
     private val CURSOR_ON_FREE_TEXT = Regex("""^\s*[❯›>]\s*\d+[.)]\s+$FREE""", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE))
 
+    // An option that grants more than this one action: a standing permission ("Yes, and don't ask again for ...", "Yes,
+    // allow all edits during this session", "Yes, and always allow access to ...", "Yes, and use auto mode"). It gets
+    // no button (Ormus, 2026-11-26, asked whether to keep them: "Remove them"); its text stays in the notice and he
+    // picks it in the terminal.
+    private val GRANT = Regex(
+        """don['’‘]?t ask (me )?again|do not ask again|never ask|always allow|\balways\b|allow all\b|this session\b|rest of the session|auto mode|auto-accept|bypass|from now on|all future|trust (this|the) folder""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // An option that says yes: what a plan menu's grant starts with, whatever kind herdr-core calls that menu.
+    private val YES = Regex("""^\d+\.\s+Yes\b""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Whether [option] ("2. Yes, and ...") grants a standing permission, on a menu of [kind]. A permission menu is judged on
+     * every option. A question's answers are its own words ("Continue in this session", "Use tabs from now on"): only an
+     * option that says yes counts there, so a plan menu that arrives as a question still loses its "Yes, and use auto mode".
+     */
+    private fun grants(option: String, kind: NeedsYouKind?): Boolean = GRANT.containsMatchIn(option) && (kind == NeedsYouKind.PERMISSION || YES.containsMatchIn(option))
+
+    /** Whether a button may stand for [option]: not free text, not a standing grant. */
+    private fun pickable(option: String, kind: NeedsYouKind?): Boolean = !FREE_TEXT.containsMatchIn(option) && !grants(option, kind)
+
     // A multi-select box: a number there toggles it and answers nothing.
     private val CHECKBOX = Regex("""^\d+\.\s+(\[[ xX✓✔]?]|[☐☑☒◯◉○●])""")
 
@@ -128,7 +150,7 @@ object CoreNotices {
         if (agent.agentStatus != HerdrAgentStatus.BLOCKED || core.turn == null || agent.agent !in OPTION_KINDS) return null
         if (core.needs != NeedsYouKind.PERMISSION && core.needs != NeedsYouKind.QUESTION) return null
         if (ask.options.any { CHECKBOX.containsMatchIn(it) } || QUESTION_SET.containsMatchIn(ask.shown) || CURSOR_ON_FREE_TEXT.containsMatchIn(ask.shown)) return null
-        return ask.options.filterNot { FREE_TEXT.containsMatchIn(it) }.takeIf { it.size in 1..MAX_PICKS }
+        return ask.options.filter { pickable(it, core.needs) }.takeIf { it.size in 1..MAX_PICKS }
     }
 
     /**
@@ -149,9 +171,15 @@ object CoreNotices {
 
             else -> {
                 val ask = screen?.let(HerdApproval::ask)
-                val picks = ask?.options?.filterNot { FREE_TEXT.containsMatchIn(it) }.orEmpty()
+                val kind = (state as? AgentState.NeedsYou)?.kind
+                val picks = ask?.options?.filter { pickable(it, kind) }.orEmpty()
                 when {
-                    ask == null || ask.shown.hashCode() != mark || picks.none { it.substringBefore('.') == option } -> HerdAnswerOutcome.PromptChanged
+                    ask == null || ask.shown.hashCode() != mark -> HerdAnswerOutcome.PromptChanged
+
+                    // A press of an older notice on a grant's number: the menu is as it was, nothing proves what it would pick.
+                    ask.options.any { it.substringBefore('.') == option && grants(it, kind) } -> HerdAnswerOutcome.Unproven
+
+                    picks.none { it.substringBefore('.') == option } -> HerdAnswerOutcome.PromptChanged
 
                     // Judged on the whole screen, not only on what the notice showed: a set of questions whose tab bar
                     // the notice left out, a multi-select, a cursor on free text. A number there does not just answer.

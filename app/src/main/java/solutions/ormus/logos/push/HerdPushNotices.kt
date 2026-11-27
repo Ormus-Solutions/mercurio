@@ -37,8 +37,9 @@ import javax.inject.Singleton
 /**
  * Turns a host's push into the notification the live Herdr monitor would post: same
  * channel, same tag (host id and pane id), Approve and Deny where [solutions.ormus.logos.herd.HerdApproval]
- * allows. A notice already showing for that pane makes no second sound: a "Finished" is left
- * alone, a "Needs you" is put in again quietly with its pane read afresh.
+ * allows. A notice already showing for that pane makes no second sound for the same block: a "Finished" is left
+ * alone, a "Needs you" for the block it shows is put in again quietly with its pane read afresh. A new block
+ * (a later `ts`, or none) sounds, whatever notice still shows.
  */
 @Singleton
 class HerdPushNotices internal constructor(
@@ -70,9 +71,16 @@ class HerdPushNotices internal constructor(
         var reading = false
         try {
             val alert = HerdPushAlert.parse(content)
+            if (alert != null && alert.cleared) return clear(context, alert)
             val notice = alert?.notice()
             val host = alert?.let { HerdPushAlert.matchHost(it.host, hostRepository.getSshHosts()) }
             if (notice == null || host == null) {
+                usageTracker.log(UsageActions.PUSH_IGNORED)
+                return false
+            }
+            // A block no newer than the newest clearing of its terminal is a late retry of one answered since.
+            val clearedAt = synchronized(clearedUpTo) { clearedUpTo[paneKey(host, notice.session, notice.agent.paneId)] }
+            if (notice is HerdAttention.Notice.NeedsYou && alert.ts > 0 && clearedAt != null && alert.isNoNewerThan(clearedAt)) {
                 usageTracker.log(UsageActions.PUSH_IGNORED)
                 return false
             }
@@ -85,10 +93,12 @@ class HerdPushNotices internal constructor(
             // question) leaves it as it is. The monitor's time is the phone's poll, after the host's.
             if (shownAt != null && notice.since?.let { it <= shownAt + SAME_BLOCK_SLACK_MS } == true) return true
             // A pane that blocks again while its notice shows: that notice's text is the earlier prompt's,
-            // and Approve carries no prompt check, so the text goes at once. No second sound. A read still
-            // running for the earlier block can no longer put its question back.
+            // and Approve carries no prompt check, so the text goes at once. This is a new block (the check
+            // above kept the same one out), so it sounds: a notice that was answered elsewhere and never cleared
+            // must not silence the agent's later questions (Ormus, 2026-11-26). A read still running for the
+            // earlier block can no longer put its question back.
             val posted = synchronized(blocks) {
-                val postedAt = notifier.showHerdNotification(context, host, notice, quiet = shownAt != null)
+                val postedAt = notifier.showHerdNotification(context, host, notice)
                 Posted(blocks.merge(paneKey(host, notice), 1L, Long::plus)!!, postedAt)
             }
             // Posted first, so a slow or failed read never delays or loses the notice. The read is
@@ -113,6 +123,24 @@ class HerdPushNotices internal constructor(
         }
     }
 
+    /**
+     * A herdr-core terminal's block was answered elsewhere: take its "Needs you" down, unless the notice showing is of
+     * a later block than the clearing's own second (the clearing arrived late). A read still running for the notice
+     * finds it gone and puts nothing back.
+     */
+    private suspend fun clear(context: Context, alert: HerdPushAlert): Boolean {
+        val host = HerdPushAlert.matchHost(alert.host, hostRepository.getSshHosts())
+        if (host == null) {
+            usageTracker.log(UsageActions.PUSH_IGNORED)
+            return false
+        }
+        synchronized(clearedUpTo) { clearedUpTo.merge(paneKey(host, alert.session.orEmpty(), alert.paneId), Clearing(alert.ts, alert.tsMs), Clearing::newest) }
+        // With milliseconds the block's own time decides; `ts` alone is whole seconds, so the block of that second may have begun any time in it.
+        notifier.clearHerdNeedsYou(context, host, alert.session.orEmpty(), alert.paneId, alert.tsMs ?: (alert.ts * 1000 + 999))
+        usageTracker.log(UsageActions.PUSH_CLEARED)
+        return true
+    }
+
     // The newest block pushed per pane (one entry per pane for the life of the process): a read reposts
     // only while its block is still the newest. Held while posting, so a repost and a new block's post
     // never interleave.
@@ -123,7 +151,13 @@ class HerdPushNotices internal constructor(
     // put in by someone else (the live monitor, for a newer block).
     private data class Posted(val generation: Long, val shownAt: Long)
 
-    private fun paneKey(host: Host, notice: HerdAttention.Notice) = "${host.username}@${host.hostname.lowercase()}:${host.port}/${notice.session}/${notice.agent.paneId}"
+    private fun paneKey(host: Host, notice: HerdAttention.Notice) = paneKey(host, notice.session, notice.agent.paneId)
+
+    private fun paneKey(host: Host, session: String, paneId: String) = "${host.username}@${host.hostname.lowercase()}:${host.port}/$session/$paneId"
+
+    // The newest clearing push per pane (one entry per pane for the life of the process; in memory only, so a restart
+    // forgets it and a retry that arrives after one is shown).
+    private val clearedUpTo = HashMap<String, Clearing>()
 
     private suspend fun readAndRepost(context: Context, host: Host, notice: HerdAttention.Notice.NeedsYou, budgetMs: Long, posted: Posted) {
         val read = try {

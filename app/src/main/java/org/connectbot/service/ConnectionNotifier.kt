@@ -338,6 +338,19 @@ class ConnectionNotifier @Inject constructor() {
         return getNotificationManager(context).activeNotifications.firstOrNull { it.tag == tag && it.id == id }?.notification?.`when`
     }
 
+    /**
+     * Take down [paneId]'s "Needs you" when it shows a block that began no later than [blockedUpTo] (epoch
+     * milliseconds): the block a clearing push is about. A notice of a later block stays. True when one was taken down.
+     */
+    fun clearHerdNeedsYou(context: Context, host: Host, session: String, paneId: String, blockedUpTo: Long): Boolean {
+        val tag = herdTag(host, session, paneId)
+        val manager = getNotificationManager(context)
+        val shown = manager.activeNotifications.firstOrNull { it.tag == tag && it.id == HERD_NEEDS_YOU_NOTIFICATION } ?: return false
+        if (shown.notification.`when` > blockedUpTo) return false
+        manager.cancel(tag, HERD_NEEDS_YOU_NOTIFICATION)
+        return true
+    }
+
     // Keyed to the machine (account, host, port), not the host row, so copies of one machine share one notice;
     // pane ids repeat across Herdr sessions, so a named session's pane carries its session.
     private fun herdTag(host: Host, session: String, paneId: String): String {

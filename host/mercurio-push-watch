@@ -19,6 +19,8 @@ Python 3 standard library only.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import http.client
 import json
 import os
 import signal
@@ -38,6 +40,13 @@ STRUCTURE_EVENTS = ("pane.created", "pane.closed")
 MAX_BACKOFF = 60.0
 # How often to look for Herdr sessions that started since the last look.
 RESCAN = 15.0
+# A core push that failed is sent again to the endpoints that failed, after each of these pauses (seconds), and only
+# while its alert still holds (the agent still waits in that state, in that turn). At most RETRY_MAX are waiting at once.
+RETRY_DELAYS = (5.0, 15.0, 45.0)
+RETRY_MAX = 20
+# A terminal's blocks go out at least this many seconds apart: a flapping one (blocked, answered, blocked...) cannot
+# push without limit. A second block inside it is held, not lost.
+BLOCK_FLOOR = 5.0
 
 
 def log(message: str) -> None:
@@ -82,13 +91,28 @@ def running(sock_path: str) -> bool:
         return False
 
 
-def read_endpoints(path: str) -> list[str]:
+def scan_endpoints(path: str) -> tuple[list[str], int]:
+    """The usable endpoint URLs of the file, and how many lines were bad (not a URL, such as `http://[bad`). One bad line
+    is skipped on its own; it never costs the good ones."""
     try:
         with open(path, encoding="utf-8") as f:
             lines = [line.strip() for line in f]
-    except FileNotFoundError:
-        return []
-    return [u for u in lines if u and not u.startswith("#") and urlsplit(u).scheme in ("http", "https")]
+    except (OSError, ValueError):  # no file, a directory, no permission, bytes that are not UTF-8: no endpoints
+        return [], 0
+    good, bad = [], 0
+    for u in lines:
+        if not u or u.startswith("#"):
+            continue
+        try:
+            if urlsplit(u).scheme in ("http", "https"):
+                good.append(u)
+        except ValueError:
+            bad += 1
+    return good, bad
+
+
+def read_endpoints(path: str) -> list[str]:
+    return scan_endpoints(path)[0]
 
 
 def post_json(url: str, body: bytes, timeout: float = 5.0) -> int:
@@ -97,12 +121,34 @@ def post_json(url: str, body: bytes, timeout: float = 5.0) -> int:
         return resp.status
 
 
-def send(endpoints_path: str, message: dict, post: Callable[[str, bytes], int], what: str) -> None:
-    """POST [message] to every endpoint in the file; a failing endpoint does not stop the others."""
+def transient(error: Exception) -> bool:
+    """Whether waiting may mend [error]: a network failure (a refused or reset connection, a timeout, a server that hung up)
+    or a server's 5xx or 429. A refusal (another 4xx) and a bad URL or an unencodable one will not change."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code >= 500 or error.code == 429
+    if isinstance(error, http.client.InvalidURL):
+        return False
+    return isinstance(error, (OSError, http.client.HTTPException))
+
+
+def describe(error: Exception) -> str:
+    """What the log may say of a failure: never its message, which can carry the URL (and so the phone's topic)."""
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    return type(error).__name__
+
+
+def send(
+    endpoints_path: str, message: dict, post: Callable[[str, bytes], int], what: str, only: Iterable[str] | None = None
+) -> list[str]:
+    """POST [message] to every endpoint in the file (only those in [only], when given); a failing endpoint does not
+    stop the others. Returns the endpoints that failed in a way a later try may mend."""
     endpoints = read_endpoints(endpoints_path)
-    if not endpoints:
+    if only is not None:
+        endpoints = [u for u in endpoints if u in set(only)]
+    elif not endpoints:
         log(f"{what}: no endpoints in {endpoints_path}")
-        return
+    failed = []
     body = json.dumps(message, separators=(",", ":")).encode()
     for url in endpoints:
         where = urlsplit(url).netloc
@@ -110,7 +156,10 @@ def send(endpoints_path: str, message: dict, post: Callable[[str, bytes], int], 
             code = post(url, body)
             log(f"{what}: pushed to {where} ({code})")
         except Exception as e:  # a bad endpoint must not stop the others, or the watcher
-            log(f"{what}: push to {where} failed: {e}")
+            log(f"{what}: push to {where} failed: {describe(e)}")
+            if transient(e):
+                failed.append(url)
+    return failed
 
 
 def herdr_request(sock_path: str, method: str, params: dict) -> dict:
@@ -124,6 +173,148 @@ def herdr_request(sock_path: str, method: str, params: dict) -> dict:
     if "error" in reply:
         raise RuntimeError(f"{method}: {reply['error'].get('code')}")
     return reply["result"]
+
+
+# --- health -----------------------------------------------------------------
+# The watcher says how it is (a state file), a check reads it (`--check`), and systemd restarts it when the process hangs
+# (a watchdog the process feeds itself). A deaf watcher is reported by `--check`, not restarted.
+
+# No line from hc for this long (seconds) means the watcher is deaf: hc dead, wrong, or silent. The stall cut
+# (CORE_STALL) kills and restarts a silent hc first; this is the margin after it.
+DEAF_AFTER = 60.0
+# A state file older than this (seconds) is a watcher that is not running or is stuck: it writes on every
+# heartbeat (15 s) and on every failed start of hc (backoff 60 s at most).
+STATE_STALE = 120.0
+# The least gap between two pings of the systemd watchdog, and how often the process pings it.
+HEART_GAP = 5.0
+PULSE_EVERY = 30.0
+# The core thread is fresh when it made progress (read a line, started or ended a try of hc, sent a push) this recently.
+# A healthy one does at least every 60 s (a heartbeat every 15 s; a failing hc is retried with a backoff of 60 s at most).
+PROGRESS_FRESH = 90.0
+
+
+def default_state_path() -> str:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "mercurio", "push-watch.json")
+
+
+def own_sha256() -> str | None:
+    try:
+        with open(os.path.realpath(__file__), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+class State:
+    """What the watcher writes about itself, as one small JSON file (mode 600, replaced whole).
+
+    It never holds an endpoint URL (a write capability), pane text or a prompt: counts, times and the name of the
+    last error's type only."""
+
+    def __init__(self, path: str, mode: str, wall: Callable[[], float] = time.time) -> None:
+        self.path = path
+        self.wall = wall
+        self.lock = threading.Lock()
+        self.written = None
+        self.data: dict = {
+            "sha256": own_sha256(),
+            "mode": mode,
+            "pid": os.getpid(),
+            "started": wall(),
+            "terminals": 0,
+            "endpoints": 0,
+            "last_snapshot_at": None,
+            "last_hc_line_at": None,
+            "last_error": None,
+            "last_post": None,
+            "updated": None,
+        }
+
+    def update(self, write: bool = True, **fields: object) -> None:
+        with self.lock:
+            self.data.update(fields)
+            if write or self.written is None or self.wall() - self.written >= HEART_GAP:
+                self.data["updated"] = self.written = self.wall()
+                self.save()
+
+    def save(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            tmp = f"{self.path}.{os.getpid()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.data, f)
+            os.replace(tmp, self.path)
+        except OSError as e:  # health is not worth ending the watcher for
+            log(f"state not written: {e}")
+
+
+class Heart:
+    """The systemd watchdog: `WATCHDOG=1` to $NOTIFY_SOCKET, at most every few seconds, and only when the unit asked
+    for a watchdog ($WATCHDOG_USEC). The process feeds it ([pulse]) while the core thread makes progress: a core watcher
+    that is deaf (hc missing, silent) still makes progress, and is for `--check` and the state file to report; one that
+    is stuck (a call that never returns) makes none, and is restarted. Restarting the whole process would lose the blocks it knows
+    (a restart starts silent about them) and the TUI watchers with it, and the new one would be as deaf."""
+
+    def __init__(
+        self,
+        env: dict | os._Environ = os.environ,
+        clock: Callable[[], float] = time.monotonic,
+        alive: Callable[[], bool] = lambda: True,
+    ) -> None:
+        self.addr = env.get("NOTIFY_SOCKET") if env.get("WATCHDOG_USEC") else None
+        self.clock = clock
+        self.alive = alive
+        self.last: float | None = None
+
+    def beat(self) -> None:
+        if not self.addr:
+            return
+        now = self.clock()
+        if self.last is not None and now - self.last < HEART_GAP:
+            return
+        self.last = now
+        addr = "\0" + self.addr[1:] if self.addr.startswith("@") else self.addr
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+                s.sendto(b"WATCHDOG=1", addr)
+        except OSError as e:
+            log(f"watchdog ping failed: {e}")
+
+    def pulse(self, stop: threading.Event, every: float = PULSE_EVERY) -> None:
+        """Ping now, then every [every] seconds until [stop] is set; each time only if [alive] says the core thread is."""
+        self.tick()
+        while not stop.wait(every):
+            self.tick()
+
+    def tick(self) -> None:
+        if self.alive():
+            self.beat()
+
+
+def check_state(state: dict | None, now: float) -> tuple[int, str]:
+    """The verdict of `--check` on a state file's content: (exit code, one line). 0 healthy, 2 deaf or not
+    running, 3 no endpoints."""
+    if not isinstance(state, dict):
+        return 2, "not running: no state file (is it started with --core?)"
+    updated = state.get("updated")
+    if not isinstance(updated, (int, float)) or now - updated > STATE_STALE:
+        age = "unknown" if not isinstance(updated, (int, float)) else f"{int(now - updated)} s"
+        return 2, f"not running: the state is {age} old"
+    why = f" (last error: {state['last_error']})" if state.get("last_error") else ""
+    if "core" in str(state.get("mode")):
+        heard = state.get("last_hc_line_at")
+        if not isinstance(heard, (int, float)) or now - heard > DEAF_AFTER:
+            ago = "ever" if not isinstance(heard, (int, float)) else f"for {int(now - heard)} s"
+            return 2, f"deaf: no line from hc {ago}{why}"
+        if state.get("last_snapshot_at") is None:
+            return 2, f"deaf: hc gave no snapshot yet{why}"
+    if not state.get("endpoints"):
+        return 3, "no endpoints: the phone has not written its push address on this host (docs/PUSH.md)"
+    post = state.get("last_post")
+    last = f", last push {'ok' if post.get('ok') else 'FAILED'}" if isinstance(post, dict) else ""
+    return 0, f"ok: {state.get('terminals')} terminals, {state.get('endpoints')} endpoints{last}, sha {str(state.get('sha256'))[:12]}"
 
 
 class Watcher:
@@ -357,11 +548,15 @@ class CoreWatcher:
         sleep: Callable[[float], None] = time.sleep,
         settle: float = CORE_SETTLE,
         seen_grace: float = CORE_SEEN_GRACE,
+        state: State | None = None,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self.host = host
         self.endpoints_path = endpoints_path
         self.debounce = debounce
-        self.post = post
+        self.state = state
+        self.wall = wall
+        self.post = self.recorded(post)
         self.clock = clock
         self.spawn = spawn or (lambda: hc_lines())
         self.schedule = schedule
@@ -371,12 +566,55 @@ class CoreWatcher:
         self.terms: dict[str, dict] = {}
         self.pending: dict[str, dict] = {}
         self.last_push: dict[tuple[str, str, int], float] = {}
+        self.blocks: dict[str, int] = {}  # how many times each terminal blocked: the debounce counts each block
+        self.last_ms: dict[str, int] = {}  # the time of each terminal's newest push, in milliseconds
+        self.last_blocked: dict[str, float] = {}  # when each terminal's block last went out (the floor)
+        self.announced: set[str] = set()  # terminals whose block this watcher pushed: the ones it may clear
         self.floor = -1
         self.synced = False
         self.snapshots = 0
         self.token = 0
         self.lock = threading.RLock()
         self.outbox: list[tuple[dict, str]] = []
+        self.retries = 0
+        self.progress = clock()
+
+    # -- health
+
+    def tick(self) -> None:
+        """The core thread made progress: it read a line, began or ended a try of hc, or sent a push."""
+        self.progress = self.clock()
+
+    def fresh(self, within: float = PROGRESS_FRESH) -> bool:
+        """The core thread made progress lately. A stuck one (a call that never returns) stops the watchdog's pings."""
+        return self.clock() - self.progress < within
+
+    def note(self, write: bool = True, **fields: object) -> None:
+        """Tell the state file something (a no-op without one); the endpoints count is read fresh each time."""
+        if self.state is None:
+            return
+        try:  # health is not worth ending the stream for
+            good, bad = scan_endpoints(self.endpoints_path)
+            self.state.update(write=write, endpoints=len(good), endpoint_errors=bad, **fields)
+        except Exception as e:
+            log(f"state not updated: {type(e).__name__}")
+
+    def recorded(self, post: Callable[[str, bytes], int]) -> Callable[[str, bytes], int]:
+        """[post] that keeps the result of the last try (the kind of error only, never the URL)."""
+
+        def go(url: str, body: bytes) -> int:
+            self.tick()
+            try:
+                code = post(url, body)
+            except Exception as e:
+                self.tick()
+                self.note(last_post={"at": self.wall(), "ok": False, "detail": type(e).__name__})
+                raise
+            self.tick()
+            self.note(last_post={"at": self.wall(), "ok": True, "detail": str(code)})
+            return code
+
+        return go
 
     # -- reading the stream
 
@@ -384,15 +622,20 @@ class CoreWatcher:
         backoff = 1.0
         down = False
         while True:
+            self.tick()
             self.floor = -1
             before = self.snapshots
+            error = None
             try:
                 self.consume(self.spawn())
-                reason = "hc exited"
+                reason = error = "hc exited"
             except (KeyboardInterrupt, SystemExit):
                 raise
             except Exception as e:  # a surprise in the stream must not end the watcher: start over
                 reason = f"{type(e).__name__}: {e}"
+                error = type(e).__name__
+            self.tick()
+            self.note(last_error=error)
             if self.snapshots > before:
                 backoff = 1.0
                 down = False
@@ -412,6 +655,7 @@ class CoreWatcher:
                 close()
 
     def handle(self, line: str) -> None:
+        self.tick()
         try:
             msg = json.loads(line)
         except ValueError:
@@ -420,8 +664,10 @@ class CoreWatcher:
             return
         params = msg.get("params")
         params = params if isinstance(params, dict) else {}
+        method = msg.get("method")
         with self.lock:
-            method = msg.get("method")
+            if method in ("heartbeat", "event", "missed") or (method is None and isinstance(msg.get("terminals"), list)):
+                self.note(write=False, last_hc_line_at=self.wall(), terminals=len(self.terms))
             if method is None and isinstance(msg.get("terminals"), list):
                 self.sync(msg["terminals"], msg.get("seq"))
                 self.snapshots += 1
@@ -436,7 +682,44 @@ class CoreWatcher:
         with self.lock:
             out, self.outbox = self.outbox, []
         for message, what in out:
-            send(self.endpoints_path, message, self.post, what)
+            self.deliver(message, what, None, 0)
+
+    def deliver(self, message: dict, what: str, only: list[str] | None, attempt: int) -> None:
+        """One try; the endpoints that failed get another after the next pause, while the alert still holds."""
+        failed = send(self.endpoints_path, message, self.post, what, only)
+        if not failed:
+            return
+        if attempt >= len(RETRY_DELAYS):
+            log(f"{what}: gave up after {attempt + 1} tries")
+            return
+        with self.lock:
+            if self.retries >= RETRY_MAX:
+                log(f"{what}: not sent again ({RETRY_MAX} are waiting already)")
+                return
+            self.retries += 1
+        self.schedule(RETRY_DELAYS[attempt], lambda: self.retry(message, what, failed, attempt + 1))
+
+    def retry(self, message: dict, what: str, failed: list[str], attempt: int) -> None:
+        with self.lock:
+            self.retries -= 1
+            holds = self.still_holds(message)
+        if not holds:
+            log(f"{what}: not sent again (it no longer holds)")
+            return
+        self.deliver(message, what, failed, attempt)
+
+    def still_holds(self, message: dict) -> bool:
+        """The terminal still waits in the state the message announced, in the same turn (call with the lock held); a clearing holds until the terminal blocks again."""
+        term = self.terms.get(message.get("pane_id"))
+        if message.get("state") == "cleared":
+            # Its own state: it holds until the terminal blocks again (a newer block, whose notice it would take
+            # down). A terminal that is gone still needs its notice taken down.
+            return term is None or term["word"] not in NEEDS
+        if term is None or term["parent"] is not None or term["turn"] != message.get("turn"):
+            return False
+        if message.get("state") == "blocked":
+            return term["word"] in NEEDS
+        return term["word"] is not None and term["word"] not in BUSY
 
     def timed(self, addr: str, token: int) -> None:
         self.fire(addr, token)
@@ -466,6 +749,8 @@ class CoreWatcher:
             prev = self.terms.get(addr, {}).get("word")
             self.terms[addr] = self.record(t)
             alert = core_alert(prev, self.terms[addr]["word"])
+            if notify:
+                self.clear_if_answered(addr, prev)
             if notify and alert and self.terms[addr]["parent"] is None:
                 self.raise_alert(addr, alert, turn_known=True)
         for gone in set(self.terms) - seen:
@@ -473,6 +758,7 @@ class CoreWatcher:
         self.synced = True
         if whole(seq):
             self.floor = seq
+        self.note(last_snapshot_at=self.wall(), terminals=len(self.terms), last_error=None)
 
     def apply(self, params: dict) -> None:
         seq = params.get("seq")
@@ -490,6 +776,7 @@ class CoreWatcher:
             prev = self.terms[addr]["word"] if addr in self.terms else None
             self.terms[addr] = self.record(data)
             alert = core_alert(prev, self.terms[addr]["word"])
+            self.clear_if_answered(addr, prev)
             if alert and self.terms[addr]["parent"] is None:
                 self.raise_alert(addr, alert, turn_known=True)
         elif kind == "removed":
@@ -502,6 +789,7 @@ class CoreWatcher:
             prev, term["word"] = term["word"], status.get("state")
             term["kind"], term["app"] = status.get("kind"), status.get("app") or term["app"]
             alert = core_alert(prev, term["word"])
+            self.clear_if_answered(addr, prev)
             if alert and term["parent"] is None:
                 self.raise_alert(addr, alert)
         elif kind == "turn":
@@ -517,20 +805,44 @@ class CoreWatcher:
             self.terms[addr]["labels"] = data["labels"]
 
     def forget(self, addr: str) -> None:
+        """A terminal is gone (closed, or missing from a fresh snapshot). A block this watcher announced for it would
+        leave its Needs you showing for good: take it down first."""
+        term = self.terms.get(addr)
+        if term is not None and addr in self.announced and term["parent"] is None and "/" not in addr:
+            self.outbox.append((self.payload(addr, "cleared", term), f"{addr} cleared"))
         self.terms.pop(addr, None)
         self.pending.pop(addr, None)
+        self.blocks.pop(addr, None)
+        self.last_blocked.pop(addr, None)
+        self.last_ms.pop(addr, None)
+        self.announced.discard(addr)
         for key in [k for k in self.last_push if k[0] == addr]:
             del self.last_push[key]
 
     # -- deciding to push
 
+    def clear_if_answered(self, addr: str, prev: str | None) -> None:
+        """A terminal that left blocked or error, after this watcher pushed that block, tells the phone to take its
+        Needs you down: the question was answered somewhere else (the desktop app, a terminal). A finish follows
+        as its own alert when nobody looked; one somebody looked at pushes nothing, and would leave the notice."""
+        term = self.terms.get(addr)
+        if term is None or term["parent"] is not None or addr not in self.announced:
+            return
+        if prev in NEEDS and term["word"] is not None and term["word"] not in NEEDS:
+            self.raise_alert(addr, "cleared", turn_known=True)
+
     def raise_alert(self, addr: str, alert: str, turn_known: bool = False) -> None:
         """A block waits for the turn event that follows its status (or [settle]); a finish waits for [seen_grace],
-        and then, if its turn event is still missing, once more for [settle]: it is judged on its own turn."""
+        and then, if its turn event is still missing, once more for [settle]: it is judged on its own turn.
+        A clearing goes out at once."""
         self.token += 1
         token = self.token
-        self.pending[addr] = {"token": token, "alert": alert, "turn": turn_known, "retried": False}
-        if alert == "blocked" and turn_known:
+        if alert == "blocked":
+            self.blocks[addr] = self.blocks.get(addr, 0) + 1
+        self.pending[addr] = {
+            "token": token, "alert": alert, "turn": turn_known, "retried": False, "block": self.blocks.get(addr, 0),
+        }  # fmt: skip
+        if alert == "cleared" or (alert == "blocked" and turn_known):
             self.fire(addr, token)
             return
         self.schedule(self.settle if alert == "blocked" else self.seen_grace, lambda: self.timed(addr, token))
@@ -554,6 +866,14 @@ class CoreWatcher:
                 pending["retried"] = True
                 self.schedule(self.settle, lambda: self.timed(addr, token))
                 return
+            if alert == "blocked":
+                # A flapping terminal (blocked, answered, blocked...) pushes one block per floor: a second block inside
+                # it waits for the floor to end, and goes then only if the terminal still needs you. Never dropped.
+                last = self.last_blocked.get(addr)
+                wait = BLOCK_FLOOR - (self.clock() - last) if last is not None else 0.0
+                if wait > 0 and term is not None and term["word"] in NEEDS:
+                    self.schedule(wait, lambda: self.timed(addr, token))
+                    return
             del self.pending[addr]
             # A remote machine's terminal ("rohan/t7") is that machine's watcher's to announce.
             if term is None or term["parent"] is not None or "/" in addr:
@@ -562,20 +882,33 @@ class CoreWatcher:
             if alert == "blocked":
                 if word not in NEEDS:
                     return  # answered before we could say so
+            elif alert == "cleared":
+                if word is None or word in NEEDS:
+                    return  # blocked again: the new block speaks for itself
             elif word is None or word in BUSY or self.seen(term):
                 return  # working again, or someone looked
             now = self.clock()
-            key = (addr, alert, term["turn"])
+            # A block and its clearing are counted by the block, not the turn: Claude may ask twice in one turn.
+            key = (addr, alert, pending["block"] if alert in ("blocked", "cleared") else term["turn"])
             last = self.last_push.get(key)
             if last is not None and now - last < self.debounce:
                 log(f"{addr} {alert}: debounced")
                 return
             self.last_push[key] = now
+            if alert == "blocked":
+                self.last_blocked[addr] = now
+                self.announced.add(addr)
+            elif alert == "cleared":
+                self.announced.discard(addr)
             self.outbox.append((self.payload(addr, alert, term), f"{addr} {alert}"))
 
     def payload(self, addr: str, alert: str, term: dict) -> dict:
         where = term["labels"].get("where")
         space, sep, tab = where.partition(" / ") if isinstance(where, str) else ("", "", "")
+        # Milliseconds order a clearing and the next block of one second (`ts` alone cannot). Each push of a terminal is
+        # stamped no earlier than the one before it (a clock stepped back never lowers it), and a block strictly later.
+        ts_ms = max(int(time.time() * 1000), self.last_ms.get(addr, 0) + (1 if alert == "blocked" else 0))
+        self.last_ms[addr] = ts_ms
         kind = term["kind"] if term["kind"] in CORE_KINDS else None
         app = term["app"] if isinstance(term["app"], str) else ""
         return {
@@ -586,13 +919,14 @@ class CoreWatcher:
             "session": CORE_SESSION,
             "pane_id": addr,
             "agent": app[:AGENT_MAX] or None,
-            "kind": kind if alert == "blocked" else None,
+            "kind": kind if alert == "blocked" else None,  # why it blocks; a clearing and a finish have none
             "turn": term["turn"],
             "workspace_id": None,
             "workspace": space or None,
             "tab_id": None,
             "tab": (tab if sep else None) or None,
-            "ts": int(time.time()),
+            "ts": ts_ms // 1000,
+            "ts_ms": ts_ms,
         }
 
 
@@ -632,12 +966,38 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--endpoints", default=os.path.join(config_home(), "mercurio", "push-endpoints"))
     parser.add_argument("--core", action="store_true", help="also follow herdr-core (hc events); off by default")
     parser.add_argument("--hc", default="hc", help="the hc to run for --core (a user service may lack ~/.local/bin on PATH)")
+    parser.add_argument("--state", default=default_state_path(), help="where the watcher writes how it is (--core)")
+    parser.add_argument("--check", action="store_true", help="read the state file, print one line, exit non-zero if deaf or no endpoints")
     parser.add_argument("--seen-grace", type=float, default=CORE_SEEN_GRACE, help="seconds a core finish waits for a seen mark")
     return parser
 
 
+def run_check(path: str) -> int:
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError, RecursionError):  # no file, not JSON, or nested too deep to read: not running
+        state = None
+    state = state if isinstance(state, dict) else None
+    code, line = check_state(state, time.time())
+    print(line if state else f"{line} (looked in {path})")
+    return code
+
+
+def run_core(watcher: CoreWatcher, die: Callable[[int], None] = os._exit) -> None:
+    """The core watcher's thread. It must not return: if it does or fails, the whole process ends non-zero, so systemd
+    (Restart=on-failure) starts it again instead of leaving a TUI-less, core-less process running or "finished"."""
+    try:
+        watcher.run()
+    except BaseException as e:
+        log(f"core watcher ended: {type(e).__name__}")
+    die(1)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = make_parser().parse_args(argv)
+    if args.check:
+        return run_check(args.state)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     host = socket.gethostname()
     states = [s.strip() for s in args.states.split(",") if s.strip()]
@@ -653,14 +1013,16 @@ def main(argv: list[str] | None = None) -> int:
             args.debounce,
             spawn=lambda: hc_lines([args.hc, *CORE_COMMAND[1:]]),
             seen_grace=args.seen_grace,
+            state=State(args.state, "core+tui" if os.path.isdir(os.path.join(config_home(), "herdr")) else "core"),
         )
-        core = threading.Thread(target=watcher.run, name="watch-core", daemon=True)
+        core = threading.Thread(target=run_core, args=(watcher,), name="watch-core", daemon=True)
         core.start()
+        threading.Thread(target=Heart(alive=watcher.fresh).pulse, args=(threading.Event(),), name="watchdog", daemon=True).start()
         log("following herdr-core (hc events)")
     try:
         code = make(herdr_socket(args.session), args.session).run() if args.session else Sessions(make).run()
         if core is not None and code == 0:
-            core.join()  # no Herdr TUI here (it returns 0 at once); the core watcher is the job
+            core.join()  # no Herdr TUI here (it returns 0 at once); the core watcher is the job (it never returns)
         return code
     except KeyboardInterrupt:
         return 0

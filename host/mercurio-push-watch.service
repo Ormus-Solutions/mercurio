@@ -3,8 +3,15 @@ Description=Mercurio push watcher (Herdr agent alerts to UnifiedPush)
 Documentation=https://github.com/Ormus-Solutions/mercurio/blob/main/docs/PUSH.md
 
 [Service]
-ExecStart=%h/.local/bin/mercurio-push-watch
-# Exit 0 means no Herdr on this host: stay stopped. Anything else: start again.
+# The process pings the watchdog every 30 s while its core thread makes progress (WatchdogSec=120 is four pings): a
+# stuck core thread is restarted. A deaf one (hc missing, herdr-core down) still makes progress and is not restarted:
+# `mercurio-push-watch --check` and the state file say so, because a restart would lose the blocks the watcher knows.
+# NotifyAccess=main lets this process send the ping.
+Type=simple
+NotifyAccess=main
+WatchdogSec=120
+ExecStart=%h/.local/bin/mercurio-push-watch --core --hc %h/.local/bin/hc
+# Exit 0 means nothing to watch: stay stopped. Anything else: start again.
 Restart=on-failure
 RestartSec=10
 

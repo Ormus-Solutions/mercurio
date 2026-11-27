@@ -283,4 +283,5 @@ push:received
 push:ignored
 push:tail-read
 push:tail-missed
+push:cleared
 auth:password-saved

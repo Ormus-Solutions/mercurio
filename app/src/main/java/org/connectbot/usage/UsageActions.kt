@@ -470,6 +470,9 @@ object UsageActions {
     const val PUSH_RECEIVED = "push:received"
     const val PUSH_IGNORED = "push:ignored"
 
+    // A herdr-core terminal's block was answered elsewhere; its "Needs you" was taken down (or none showed).
+    const val PUSH_CLEARED = "push:cleared"
+
     // After a pushed "Needs you" was posted, the phone read the blocked pane's end over a short
     // login (read) or could not, without asking anyone or in time (missed). Never the text.
     const val PUSH_TAIL_READ = "push:tail-read"
@@ -539,7 +542,7 @@ object UsageActions {
         SWIPE_NEXT_AGENT, SWIPE_PREV_AGENT,
         TERMINAL_MOUSE_CLICK, HERDR_DRAG_SCROLL, GESTURE_DRAG_ARROW,
         PUSH_REGISTERED, PUSH_FAILED, PUSH_UNREGISTERED, PUSH_HOST_SYNCED, PUSH_RECEIVED, PUSH_IGNORED,
-        PUSH_TAIL_READ, PUSH_TAIL_MISSED,
+        PUSH_TAIL_READ, PUSH_TAIL_MISSED, PUSH_CLEARED,
         AUTH_PASSWORD_SAVED,
     )
 

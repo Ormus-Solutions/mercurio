@@ -243,8 +243,10 @@ management come from ConnectBot. Mercurio is maintained by
   "Open Mercurio to answer." A notification raised by a push gets its buttons
   when its pane read comes in. Other agents get the
   notification without the buttons. A herdr-core Claude agent's menu gets one
-  button per option (up to three: "1. Yes", "2. Yes, and always allow ...",
-  "3. No, ..."), each held to that exact menu.
+  button per option (up to three: "1. Yes", "2. Yes, but only this file",
+  "3. No, ..."), each held to that exact menu. An option that grants more than this one
+  action ("Yes, and don't ask again", "allow all edits during this session", "use auto
+  mode") gets no button: it stays in the notice's text, and you pick it in the terminal.
 - **Push.** While Android has the app frozen, a watcher on the host can wake
   it through [UnifiedPush][unifiedpush] and an [ntfy][ntfy] server you run.
   See [docs/PUSH.md](docs/PUSH.md).
