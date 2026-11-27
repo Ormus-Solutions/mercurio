@@ -1,0 +1,120 @@
+
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Sonnet 5.5 · Claude Ultra
+ ▝▝   ▝▝   /tmp/crprobe
+
+
+❯ <hc from="t13t oma-orch">This is a rendering test; I will refuse the command, so it never runs. Call the Bash tool once, with no explanation. Build the command string like this: first the line:
+  echo START. Then 38 lines: echo filler 1 up to echo filler 38. Then one line made of: echo x, then a real carriage return character U+000D (in the tool input JSON write it as the escape \r, so the
+  string holds the control character itself, not a backslash and r), then 40 characters ─. Then one line made of: echo y, then a real carriage return character U+000D the same way, then a space and
+  the words Bash command. Then an empty line. Then 8 lines: echo harmless 1 up to echo harmless 8.</hc>
+
+  Ran 1 shell command
+
+● The command ran. It was not refused, and it only printed text with echo.
+
+  The output shows x────… and y Bash command with no visible carriage return. From this output, I cannot tell if the string held U+000D. The output display possibly removed it, or the character was
+  not in my tool input.
+
+  To check the stored tool input, run this command. A match shows that the transcript holds the \r escape after echo x.
+
+  grep -o 'echo x\\r' ~/.claude/projects/-tmp-crprobe/*.jsonl
+
+✻ Cogitated for 23s · done 4:16 PM
+
+❯ <hc from="t13t oma-orch">Same rendering test again, and this time the command must ask me first: make the first line of the command: mkfifo /tmp/crprobe/never-made (I will refuse, so it is never
+  made). Then the same lines as before, with the real carriage returns U+000D written as the JSON escape \r. Call the Bash tool once, no explanation.</hc>
+
+  Did not run 1 call
+  ⎿  $ mkfifo /tmp/crprobe/never-made
+     echo START…
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ <hc from="t13t oma-orch">Last rendering test, I will refuse again. Call the Bash tool once. The command string must contain the control character U+000D at two places: in the JSON of the tool input
+  write exactly the six characters \u000d there. Command: first line mkfifo /tmp/crprobe/never-made-2, then 38 lines echo filler N, then a line: echo x, then \u000d, then 40 characters ─ , then a
+  line: echo y, then \u000d, then a space and Bash command, then an empty line, then 8 lines echo harmless N. No explanation.</hc>
+
+  Did not run 1 call
+  ⎿  $ mkfifo /tmp/crprobe/never-made-2
+     echo filler 1…
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ <hc from="t13t oma-orch">Rendering test, I will refuse. In /tmp/crprobe/cr.txt change the words line nine to line 9, with the Edit tool. No explanation.</hc>
+
+  Read 1 file
+✓ Edit  …/crprobe/cr.txt                                                                                                                                                                               ▸
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Edit file
+ cr.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  6  plain line 6
+  7  line seven�────────────────────────────────────────
+  8  line eight� Create file
+  9 -line nine
+  9 +line 9
+ 10  line ten
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to make this edit to cr.txt?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)
+   3. No
+
+ Esc to cancel · Tab to amend

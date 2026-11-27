@@ -34,6 +34,7 @@ import org.connectbot.data.entity.Host
 import org.connectbot.ui.MainActivity
 import org.connectbot.usage.UsageActions
 import org.connectbot.util.HostConstants
+import solutions.ormus.logos.herd.CoreAnswerOnce
 import solutions.ormus.logos.herd.CoreNotices
 import solutions.ormus.logos.herd.HerdAnswer
 import solutions.ormus.logos.herd.HerdAnswerOutcome
@@ -169,6 +170,9 @@ class ConnectionNotifier @Inject constructor() {
         val agent = notice.agent
         val tag = herdTag(host, notice.session, agent.paneId)
         val needsYou = notice is HerdAttention.Notice.NeedsYou
+        // A new Needs you is a new question, though its screen may read as the one answered a moment ago (a retry): the
+        // answered memory of that terminal ends. A quiet update is the same block and keeps it.
+        if (needsYou && !quiet) CoreAnswerOnce.shared.forget(CoreAnswerOnce.key(host.nickname, agent.paneId))
         val res = context.resources
         val name = agentName(context, agent.agent)
         val place = listOfNotNull(notice.workspaceLabel, notice.tabLabel).joinToString(" / ").ifEmpty { null }
@@ -214,20 +218,25 @@ class ConnectionNotifier @Inject constructor() {
         // Enter and Esc answer a yes-or-no permission prompt and nothing else, so a button needs the hash of one
         // ([HerdAttention.Notice.NeedsYou.prompt], taken from the whole pane read). A notice with none (a push
         // whose read has not landed, a plan pick, a question) still shows and opens the app, with no buttons. The
-        // agent's state_change_seq (a snapshot's notice) is a second check beside it.
+        // agent's state_change_seq (a snapshot's notice) is a second check beside it. A notice that cut what the dialog says
+        // has no button of any kind: Approve is the key of "1. Yes", and the command's start was hidden.
         val seq = (notice as? HerdAttention.Notice.NeedsYou)?.seq?.takeIf { agent.core == null }
         val prompt = (notice as? HerdAttention.Notice.NeedsYou)?.prompt
+        // The host time of the block this notice shows, for the button to carry: a press remembers it, and a push of the same block is then no new question.
+        val blockSince = (notice as? HerdAttention.Notice.NeedsYou)?.since
         // A core agent's menu gets one button per option instead (at most three), each held to its turn and to the
         // hash of the text this notice shows, which the answer reads again from the terminal. A plain two-way yes or
         // no keeps Approve and Deny: two buttons that say the same add nothing, and Enter and Esc were measured there.
-        val picks = ask?.takeIf { needsYou && tail != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S }
+        // The notice's own mark of a cut, and the one its text carries (the phone reads that text again).
+        val cut = (notice as? HerdAttention.Notice.NeedsYou)?.cut == true || ask?.cut == true
+        val picks = ask?.takeIf { needsYou && !cut && tail != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S }
             ?.let { CoreNotices.optionPicks(agent, it) }
             ?.takeIf { it.size > 2 || HerdApproval.classify(checkNotNull(tail)) == null }
         if (picks != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            picks.forEach { builder.addAction(optionAction(context, host, notice.session, agent, it, checkNotNull(tail).hashCode())) }
-        } else if (needsYou && prompt != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && HerdApproval.offersAnswers(agent)) {
-            builder.addAction(answerAction(context, host, notice.session, agent, seq, prompt, HerdAnswer.APPROVE, R.string.notification_herd_approve))
-            builder.addAction(answerAction(context, host, notice.session, agent, seq, prompt, HerdAnswer.DENY, R.string.notification_herd_deny))
+            picks.forEach { builder.addAction(optionAction(context, host, notice.session, agent, it, checkNotNull(tail).hashCode(), blockSince)) }
+        } else if (needsYou && !cut && prompt != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && HerdApproval.offersAnswers(agent)) {
+            builder.addAction(answerAction(context, host, notice.session, agent, seq, prompt, HerdAnswer.APPROVE, R.string.notification_herd_approve, blockSince))
+            builder.addAction(answerAction(context, host, notice.session, agent, seq, prompt, HerdAnswer.DENY, R.string.notification_herd_deny, blockSince))
         }
 
         val manager = getNotificationManager(context)
@@ -277,6 +286,8 @@ class ConnectionNotifier @Inject constructor() {
     fun showHerdAnswer(context: Service, host: Host, session: String, paneId: String, agentKind: String?, outcome: HerdAnswerOutcome) {
         val tag = herdTag(host, session, paneId)
         val manager = getNotificationManager(context)
+        // A notice of an older build carried no tag: its "Sending" went out under the tag that build used.
+        manager.cancel(legacyTag(host, session, paneId), HERD_NEEDS_YOU_NOTIFICATION)
         val res = context.resources
         val name = agentName(context, agentKind)
         val (title, text) = when (outcome) {
@@ -293,6 +304,10 @@ class ConnectionNotifier @Inject constructor() {
                 res.getString(R.string.notification_herd_answer_failed, name, host.nickname) to
                     res.getString(R.string.notification_herd_open_app)
 
+            HerdAnswerOutcome.AlreadyAnswered ->
+                res.getString(R.string.notification_herd_already_answered, name, host.nickname) to
+                    res.getString(R.string.notification_herd_nothing_more_sent)
+
             is HerdAnswerOutcome.Failed ->
                 res.getString(R.string.notification_herd_answer_failed, name, host.nickname) to outcome.reason
         }
@@ -304,28 +319,76 @@ class ConnectionNotifier @Inject constructor() {
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setSilent(true)
+            .addExtras(answerNote())
             .setAutoCancel(true)
         manager.notify(tag, HERD_NEEDS_YOU_NOTIFICATION, builder.build())
     }
 
     /**
+     * The press itself: the "Needs you" is replaced, silently and without buttons, by "Sending <label>...", so a second
+     * tap has nothing to press while the answer is on its way. The outcome ([showHerdAnswer]) replaces it again.
+     */
+    fun showHerdSending(context: Service, request: HerdAnswerRequest, label: String) {
+        val tag = request.tag ?: legacyTag(request.hostId, request.session, request.paneId)
+        val res = context.resources
+        val builder = newNotificationBuilder(context, AGENT_CHANNEL)
+            .setContentTitle(res.getString(R.string.notification_herd_sending, label))
+            .setContentText(res.getString(R.string.notification_herd_sending_to, agentName(context, request.agentKind), request.hostName ?: res.getString(R.string.notification_herd_host_unnamed)))
+            .setContentIntent(openAppIntent(context, request, tag))
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setSilent(true)
+            .addExtras(answerNote())
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            // If the outcome never comes (the process died, a step threw), the notice does not stay on "Sending".
+            .setTimeoutAfter(SENDING_TIMEOUT_MS)
+        getNotificationManager(context).notify(tag, HERD_NEEDS_YOU_NOTIFICATION, builder.build())
+    }
+
+    /**
      * Approve or Deny for a host that is no longer saved: the "Needs you" is replaced by why nothing was sent.
      */
-    fun showHerdHostGone(context: Service, request: HerdAnswerRequest) {
+    fun showHerdHostGone(context: Service, request: HerdAnswerRequest) = showHerdRequestNote(context, request, context.resources.getString(R.string.notification_herd_host_gone))
+
+    /** An answer that ended in an error nobody caught: the "Sending" notice says so instead of staying. */
+    fun showHerdAnswerError(context: Service, request: HerdAnswerRequest) = showHerdRequestNote(context, request, context.resources.getString(R.string.notification_herd_answer_unfinished))
+
+    private fun showHerdRequestNote(context: Service, request: HerdAnswerRequest, text: String) {
         // A notice from before the tag was carried: the tag by the host row's id, as the build before the machine tag keyed it.
         val tag = request.tag ?: legacyTag(request.hostId, request.session, request.paneId)
         val res = context.resources
         val title = res.getString(R.string.notification_herd_answer_failed, agentName(context, request.agentKind), request.hostName ?: res.getString(R.string.notification_herd_host_unnamed))
-        val text = res.getString(R.string.notification_herd_host_gone)
         val builder = newNotificationBuilder(context, AGENT_CHANNEL)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(openAppIntent(context, request, "$tag:note"))
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setSilent(true)
+            .addExtras(answerNote())
             .setAutoCancel(true)
         getNotificationManager(context).notify(tag, HERD_NEEDS_YOU_NOTIFICATION, builder.build())
+    }
+
+    private fun answerNote() = android.os.Bundle().apply { putBoolean(EXTRA_ANSWER_NOTE, true) }
+
+    // Opens the app on the agent a request names, with no host row to read (the host may be gone): a core terminal's watch
+    // view, or a Herdr pane in its session.
+    private fun openAppIntent(context: Context, request: HerdAnswerRequest, key: String): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            addCategory("solutions.ormus.logos.category.NOTICE.$key")
+            if (request.isCore) {
+                putExtra(MainActivity.EXTRA_CORE_ADDRESS, request.paneId)
+                putExtra(MainActivity.EXTRA_CORE_HOST, request.hostId)
+            } else {
+                putExtra(MainActivity.EXTRA_HERD_PANE, request.paneId)
+                putExtra(MainActivity.EXTRA_HERD_SESSION, request.session)
+            }
+            putExtra(MainActivity.EXTRA_HERD_NOTICE, UsageActions.NOTIFY_NEEDS_YOU_OPEN)
+        }
+        return PendingIntent.getActivity(context, key.hashCode(), intent, pendingIntentFlags)
     }
 
     /**
@@ -335,7 +398,8 @@ class ConnectionNotifier @Inject constructor() {
     fun herdNoticeShownAt(context: Context, host: Host, notice: HerdAttention.Notice): Long? {
         val tag = herdTag(host, notice.session, notice.agent.paneId)
         val id = if (notice is HerdAttention.Notice.NeedsYou) HERD_NEEDS_YOU_NOTIFICATION else HERD_FINISHED_NOTIFICATION
-        return getNotificationManager(context).activeNotifications.firstOrNull { it.tag == tag && it.id == id }?.notification?.`when`
+        // Only a notice of the agent's own: the "Sending" and outcome notices of an answer are no block shown.
+        return getNotificationManager(context).activeNotifications.firstOrNull { it.tag == tag && it.id == id && !it.notification.extras.getBoolean(EXTRA_ANSWER_NOTE) }?.notification?.`when`
     }
 
     /**
@@ -389,7 +453,7 @@ class ConnectionNotifier @Inject constructor() {
     }
 
     @RequiresApi(Build.VERSION_CODES.S)
-    private fun answerAction(context: Context, host: Host, session: String, agent: HerdrAgentInfo, seq: Long?, prompt: Int?, answer: HerdAnswer, label: Int): NotificationCompat.Action {
+    private fun answerAction(context: Context, host: Host, session: String, agent: HerdrAgentInfo, seq: Long?, prompt: Int?, answer: HerdAnswer, label: Int, since: Long? = null): NotificationCompat.Action {
         val intent = Intent(context, TerminalManager::class.java).apply {
             action = ACTION_HERD_ANSWER
             putExtra(EXTRA_HERD_HOST, host.id)
@@ -405,6 +469,7 @@ class ConnectionNotifier @Inject constructor() {
             prompt?.let { putExtra(EXTRA_HERD_PROMPT, it) }
             // A core notice answers only while the agent's turn is the one it was raised at.
             agent.core?.turn?.let { putExtra(EXTRA_HERD_TURN, it) }
+            since?.let { putExtra(EXTRA_HERD_SINCE, it) }
         }
         val code = "${herdTag(host, session, agent.paneId)}:${answer.name}".hashCode()
         val pending = PendingIntent.getService(context, code, intent, pendingIntentFlags)
@@ -415,7 +480,7 @@ class ConnectionNotifier @Inject constructor() {
 
     /** One option button of a core menu: [label] is the option as numbered on screen ("2. Yes, and ..."). */
     @RequiresApi(Build.VERSION_CODES.S)
-    private fun optionAction(context: Context, host: Host, session: String, agent: HerdrAgentInfo, label: String, menu: Int): NotificationCompat.Action {
+    private fun optionAction(context: Context, host: Host, session: String, agent: HerdrAgentInfo, label: String, menu: Int, since: Long? = null): NotificationCompat.Action {
         val option = label.substringBefore('.')
         val tag = herdTag(host, session, agent.paneId)
         val intent = Intent(context, TerminalManager::class.java).apply {
@@ -426,9 +491,11 @@ class ConnectionNotifier @Inject constructor() {
             putExtra(EXTRA_HERD_AGENT, agent.agent)
             putExtra(EXTRA_HERD_OPTION, option)
             putExtra(EXTRA_HERD_MENU, menu)
+            putExtra(EXTRA_HERD_LABEL, label)
             putExtra(EXTRA_HERD_TAG, tag)
             putExtra(EXTRA_HERD_HOST_NAME, host.nickname)
             agent.core?.turn?.let { putExtra(EXTRA_HERD_TURN, it) }
+            since?.let { putExtra(EXTRA_HERD_SINCE, it) }
         }
         val pending = PendingIntent.getService(context, "$tag:option:$option".hashCode(), intent, pendingIntentFlags)
         return NotificationCompat.Action.Builder(null, label, pending)
@@ -544,5 +611,15 @@ class ConnectionNotifier @Inject constructor() {
         /** Extras on an option button of a core menu: the option's number (a String, 1 to 9), and the hash of the notice's text (an Int). */
         const val EXTRA_HERD_OPTION = "solutions.ormus.logos.extra.HERD_OPTION"
         const val EXTRA_HERD_MENU = "solutions.ormus.logos.extra.HERD_MENU"
+
+        // How long a "Sending" notice may stay if no outcome replaces it.
+        private const val SENDING_TIMEOUT_MS = 60_000L
+
+        // Set on the notices an answer posts ("Sending ...", its outcome): they are not a Needs you showing.
+        private const val EXTRA_ANSWER_NOTE = "solutions.ormus.logos.extra.ANSWER_NOTE"
+
+        /** Extra beside [EXTRA_HERD_TURN]: the host time the notice's block began (a Long), when the notice knew it. */
+        const val EXTRA_HERD_SINCE = "solutions.ormus.logos.extra.HERD_SINCE"
+        const val EXTRA_HERD_LABEL = "solutions.ormus.logos.extra.HERD_LABEL"
     }
 }

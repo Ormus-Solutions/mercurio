@@ -107,6 +107,8 @@ class HerdSession(
     private val sendKey: (HerdrTermKey) -> Unit = {},
     /** Whether the herdr-core setting is on (read when the session starts); off runs no `hc` command. */
     private val coreEnabled: () -> Boolean = { false },
+    /** Which core blocks were answered, and the lock per terminal: shared by every session of a process, so a double press meets itself. */
+    private val coreAnswers: CoreAnswerOnce = CoreAnswerOnce(),
 ) {
     // The notification rules keep per-pane memory, and pane ids repeat across sessions: one set per session.
     private val attentions = HashMap<String, HerdAttention>()
@@ -203,7 +205,7 @@ class HerdSession(
     private fun withPaneTail(notice: HerdAttention.Notice): HerdAttention.Notice {
         if (notice !is HerdAttention.Notice.NeedsYou) return notice
         val read = stdoutOrNull(AgentsBoard.readCommand(notice.session, notice.agent.paneId, HerdApproval.READ_LINES))
-        return notice.copy(paneTail = read?.let { HerdApproval.noticeTail(it) }, prompt = read?.let(CoreNotices::fingerprint))
+        return notice.copy(paneTail = read?.let { HerdApproval.noticeTail(it) }, prompt = read?.let(CoreNotices::fingerprint), cut = read?.let { HerdApproval.ask(it)?.cut } == true)
     }
 
     // The attached session's own poll, beside the monitor's poll of the default: its agents get the same
@@ -268,14 +270,19 @@ class HerdSession(
         }
     }
 
-    private fun pollCore() {
+    private suspend fun pollCore() {
         val began = clock()
         val generation = synchronized(coreLock) { coreGeneration }
         val read = coreSource.read(true, hostName, began, ::runQuiet)
         synchronized(coreLock) { if (generation == coreGeneration) _coreRead.value = CoreRead(read, began) }
         val result = read as? CoreSource.Result.Agents ?: return
+        // A terminal seen not blocked has moved on from what was answered: its next block is a new one.
+        // Under the terminal's lock: a press in its read, check and key is not undone from beside it.
+        result.agents.filter { it.state !is AgentState.NeedsYou }.forEach { a -> CoreAnswerOnce.key(hostName, a.address).let { k -> coreAnswers.alone(k) { coreAnswers.forget(k) } } }
         // The console shows a TUI session: no core terminal is what he looks at yet.
         val notices = coreAttention.onSnapshot(CoreNotices.snapshot(result.agents), sessionOnScreen = false)
+        // A new "Needs you" is a new question, though its screen may read as the one answered a moment ago.
+        notices.filterIsInstance<HerdAttention.Notice.NeedsYou>().forEach { n -> CoreAnswerOnce.key(hostName, n.agent.paneId).let { k -> coreAnswers.alone(k) { coreAnswers.forget(k) } } }
         if (notices.isNotEmpty()) onNotices(notices.map { withCoreScreen(it.inSession(CoreNotices.SESSION)) })
     }
 
@@ -313,7 +320,7 @@ class HerdSession(
     private fun withCoreScreen(notice: HerdAttention.Notice): HerdAttention.Notice {
         if (notice !is HerdAttention.Notice.NeedsYou) return notice
         val screen = runQuiet(CoreNotices.getCommand(notice.agent.paneId))?.takeIf { it.exitCode == null || it.exitCode == 0 }?.stdout?.let(CoreNotices::screenOf)
-        return notice.copy(paneTail = screen?.let { HerdApproval.noticeTail(it) }, prompt = screen?.let(CoreNotices::fingerprint))
+        return notice.copy(paneTail = screen?.let { HerdApproval.noticeTail(it) }, prompt = screen?.let(CoreNotices::fingerprint), cut = screen?.let { HerdApproval.ask(it)?.cut } == true)
     }
 
     private fun runQuiet(command: String): CommandOutput? = try {
@@ -599,6 +606,8 @@ class HerdSession(
         if (prompt != null) {
             val screen = stdoutOrNull(AgentsBoard.readCommand(session, paneId, HerdApproval.READ_LINES))
             if (screen == null || CoreNotices.fingerprint(screen) != prompt) return@withContext HerdAnswerOutcome.PromptChanged
+            // A screen that reads as cut gets no answer: what the notice showed may have hidden the command.
+            if (HerdApproval.ask(screen)?.cut == true) return@withContext HerdAnswerOutcome.Unproven
         }
         val error = HerdrApi.parseCommandError(run(HerdApproval.sendKeysCommand(paneId, keys, session)))
         if (error != null) return@withContext HerdAnswerOutcome.Failed(oneLine(error.message.ifBlank { error.code }))
@@ -610,34 +619,59 @@ class HerdSession(
      * Answer the core agent blocked in terminal [address] from its notification: re-read the terminal
      * (`hc get`) and press [answer]'s key only while it still blocks on a permission prompt and its turn
      * is still [turn], the one the notice was raised at, and its screen still the one [prompt] fingerprints.
+     * One answer per block: a second press of the same block is [HerdAnswerOutcome.AlreadyAnswered] ([CoreAnswerOnce]).
      */
-    suspend fun answerCore(address: String, answer: HerdAnswer, turn: Int?, prompt: Int?): HerdAnswerOutcome = withContext(io) {
-        if (!CoreNotices.isAddress(address)) return@withContext HerdAnswerOutcome.Failed("not a terminal address")
-        val got = runQuiet(CoreNotices.getCommand(address))
-        if (got == null || (got.exitCode != null && got.exitCode != 0)) return@withContext HerdAnswerOutcome.Failed("could not read the terminal")
-        val fresh = CoreSource().parseOne(got.stdout, hostName, clock())
-        CoreNotices.guard(fresh, turn, CoreNotices.screenOf(got.stdout), prompt)?.let { return@withContext it }
-        val sent = runQuiet(CoreNotices.keysCommand(address, answer))
-        if (sent == null || (sent.exitCode != null && sent.exitCode != 0)) return@withContext HerdAnswerOutcome.Failed(oneLine(sent?.stderr.orEmpty()).ifBlank { "the key did not reach the terminal" })
-        coreAttention.answered(address)
-        HerdAnswerOutcome.Sent
-    }
+    suspend fun answerCore(address: String, answer: HerdAnswer, turn: Int?, prompt: Int?, since: Long? = null): HerdAnswerOutcome = answerCoreOnce(
+        address,
+        since,
+        guard = { fresh, screen -> CoreNotices.guard(fresh, turn, screen, prompt) },
+        keys = { CoreNotices.keysCommand(address, answer) },
+    )
 
     /**
      * Pick option [option] (its number) on the core agent's menu in terminal [address], from its notification's
      * button: re-read the terminal and press the number only while [CoreNotices.guardOption] allows it (the same
-     * turn, the menu [mark] showed, an option of it).
+     * turn, the menu [mark] showed, an option of it). One answer per block, as [answerCore].
      */
-    suspend fun answerCoreOption(address: String, option: String, turn: Int?, mark: Int?): HerdAnswerOutcome = withContext(io) {
+    suspend fun answerCoreOption(address: String, option: String, turn: Int?, mark: Int?, since: Long? = null): HerdAnswerOutcome = answerCoreOnce(
+        address,
+        since,
+        guard = { fresh, screen -> CoreNotices.guardOption(fresh, turn, screen, mark, option) },
+        keys = { CoreNotices.optionKeysCommand(address, option) },
+    )
+
+    /**
+     * Read, check and press on terminal [address] with no other press of it in between ([CoreAnswerOnce.alone]).
+     * [guard] judges the fresh read; [keys] builds the command only once the check passed.
+     */
+    private suspend fun answerCoreOnce(
+        address: String,
+        since: Long?,
+        guard: (Agent?, String?) -> HerdAnswerOutcome?,
+        keys: () -> String,
+    ): HerdAnswerOutcome = withContext(io) {
         if (!CoreNotices.isAddress(address)) return@withContext HerdAnswerOutcome.Failed("not a terminal address")
-        val got = runQuiet(CoreNotices.getCommand(address))
-        if (got == null || (got.exitCode != null && got.exitCode != 0)) return@withContext HerdAnswerOutcome.Failed("could not read the terminal")
-        val fresh = CoreSource().parseOne(got.stdout, hostName, clock())
-        CoreNotices.guardOption(fresh, turn, CoreNotices.screenOf(got.stdout), mark, option)?.let { return@withContext it }
-        val sent = runQuiet(CoreNotices.optionKeysCommand(address, option))
-        if (sent == null || (sent.exitCode != null && sent.exitCode != 0)) return@withContext HerdAnswerOutcome.Failed(oneLine(sent?.stderr.orEmpty()).ifBlank { "the key did not reach the terminal" })
-        coreAttention.answered(address)
-        HerdAnswerOutcome.Sent
+        val key = CoreAnswerOnce.key(hostName, address)
+        coreAnswers.alone(key) {
+            val got = runQuiet(CoreNotices.getCommand(address))
+            if (got == null || (got.exitCode != null && got.exitCode != 0)) return@alone HerdAnswerOutcome.Failed("could not read the terminal")
+            val fresh = CoreSource().parseOne(got.stdout, hostName, clock())
+            val screen = CoreNotices.screenOf(got.stdout)
+            guard(fresh, screen)?.let {
+                // Not blocked, or blocked on something else: what was answered is over.
+                if (it == HerdAnswerOutcome.NotBlocked || it == HerdAnswerOutcome.PromptChanged) coreAnswers.forget(key)
+                return@alone it
+            }
+            // The guard passed, so the agent has a turn and a screen.
+            val turn = checkNotNull(fresh?.turn)
+            val shown = screen?.let(HerdApproval::noticeTail)?.hashCode()
+            if (coreAnswers.answered(key, turn, shown, clock())) return@alone HerdAnswerOutcome.AlreadyAnswered
+            val sent = runQuiet(keys())
+            if (sent == null || (sent.exitCode != null && sent.exitCode != 0)) return@alone HerdAnswerOutcome.Failed(oneLine(sent?.stderr.orEmpty()).ifBlank { "the key did not reach the terminal" })
+            coreAnswers.remember(key, turn, shown, clock(), since)
+            coreAttention.answered(address)
+            HerdAnswerOutcome.Sent
+        }
     }
 
     /**

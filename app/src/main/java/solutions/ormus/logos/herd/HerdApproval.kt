@@ -43,6 +43,12 @@ sealed interface HerdAnswerOutcome {
      */
     data object Unproven : HerdAnswerOutcome
 
+    /**
+     * This block of the core terminal was already answered by an earlier press (a double tap): nothing was sent, and
+     * the agent is on its way to the next step.
+     */
+    data object AlreadyAnswered : HerdAnswerOutcome
+
     /** Nothing or something unknown reached the pane; [reason] is one line for the notification. */
     data class Failed(val reason: String) : HerdAnswerOutcome
 }
@@ -57,8 +63,11 @@ data class ApprovalPrompt(val approve: String, val deny: String)
  * The numbered prompt at the end of a screen, as a "Needs you" shows it: [question], the line that asks it (null
  * when nothing sits above its options), [options] as numbered on screen ("1. Yes"), and [shown], the screen's own
  * lines from a few above the question through the last option, less the footer under it and any running timer.
+ * [cut]: [shown] leaves out part of what the dialog says (the start of a long command above its question, the
+ * middle of a long question): every cut carries a mark in [shown], and an option button must not answer it, since
+ * it could approve what the notice did not show.
  */
-data class ScreenAsk(val question: String?, val options: List<String>, val shown: String)
+data class ScreenAsk(val question: String?, val options: List<String>, val shown: String, val cut: Boolean = false)
 
 /**
  * Which "Needs you" notices get Approve and Deny, and the commands behind them.
@@ -145,6 +154,7 @@ object HerdApproval {
             .map { line -> line.trimEnd().trimEnd { it in BOX_DRAWING || it.isWhitespace() }.trimStart { it in BOX_DRAWING } }
             .toList()
         val text = all.map { line -> line.trim().trim { it in BOX_DRAWING || it.isWhitespace() } }
+        val screenLines = screen.lines()
         val lines = all.indices.filter { text[it].isNotEmpty() }
         val last = lines.indexOfLast { OPTION.matches(text[it]) }
         if (last < 0) return null
@@ -184,28 +194,75 @@ object HerdApproval {
         val asked = near.lastOrNull { p -> p.takeLast(QUESTION_LINES).joinToString(" ") { text[it] }.endsWith("?") } ?: near.lastOrNull()
         val at = asked?.let { paragraphs.indexOf(it) } ?: paragraphs.size
         // A question longer than a tail keeps its start and its end, where it asks.
+        val questionCut = asked != null && asked.size > TAIL_LINES
         val question = asked?.let { p -> (if (p.size <= TAIL_LINES) p.map { text[it] } else listOf(text[p.first()], "…") + p.takeLast(TAIL_LINES - 2).map { text[it] }).joinToString(" ") }
         // Room, in lines: the menu whole, the question whole, then what it asks about (a command), then what is above.
         val menu = (first..end).map { lines[it] }
         var room = TAIL_LINES - menu.size - (if (question != null) 1 else 0)
+        // What the dialog says starts at the topmost solid rule above its options that has a dialog header right under
+        // it ("Bash command", "Create file", a question's tab bar). The topmost, not the nearest: a rule drawn inside a
+        // command must not end the dialog, and anything above a real top that this misses counts as dialog (more
+        // notices cut, never fewer). What the notice leaves out of the dialog is a cut; what it leaves out above the
+        // top (the agent's own output) is not.
+        // Structural, measured on the collie fixtures: Claude's dialog top is a rule that starts at column 0, and the line right
+        // under it is one space and a header name. A command's lines are shown with three leading spaces (an edit's with a line
+        // number), so a rule or a "Bash command" that a command prints is indented and cannot be taken for the top. PREMISE
+        // (inferred, not measured on a real long command): wrapped continuation lines of a long command keep that indent.
+        val top = (0 until lines[first]).firstOrNull { i ->
+            val raw = screenLines[i].trimEnd()
+            raw.length >= RULE_MIN && raw.all { c -> c in RULE_CHARS } && screenLines.getOrNull(i + 1)?.let { isHeader(it) } == true
+        }
+        val rule = top ?: -1
+        // The header line: the first line under the top rule. Only it may be left out without a cut.
+        val headerAt = top?.let { t -> lines.first { it > t } }
+        var cut = questionCut
         // The paragraph next to the menu gets its room first (a command), then the ones above it. One longer than the room
         // keeps its first line and its end, with a mark where lines were left out.
         val between = paragraphs.drop(at + 1).asReversed().map { p ->
             val fit = maxOf(room, 2)
             room -= minOf(p.size, fit)
-            if (p.size <= fit) p.joinToString("\n") { all[it] } else (listOf(all[p.first()], CUT) + p.takeLast(fit - 1).map { all[it] }).joinToString("\n")
+            if (p.size <= fit) {
+                p.joinToString("\n") { all[it] }
+            } else {
+                cut = true
+                (listOf(all[p.first()], CUT) + p.takeLast(fit - 1).map { all[it] }).joinToString("\n")
+            }
         }.asReversed()
         val context = ArrayList<String>()
         for (p in paragraphs.take(at).asReversed()) {
-            if (room <= 0) break
-            context.add(0, p.takeLast(room).joinToString("\n") { all[it] })
+            val inDialog = p.first() > rule
+
+            // A header on its own line that is left out says nothing the notice needs: the command under it is whole.
+            val headerOnly = p.size == 1 && p.first() == headerAt
+            if (room <= 0) {
+                // Out of room: the paragraph is left out whole. A dialog's own paragraph is a cut; older output is not.
+                // And it leaves its mark, so the notice's text says it too (the phone reads the cut from the mark).
+                if (inDialog && !headerOnly) {
+                    cut = true
+                    context.add(0, CUT)
+                }
+                break
+            }
+            if (p.size <= room) {
+                context.add(0, p.joinToString("\n") { all[it] })
+            } else {
+                // The first line, a mark, then the end (as much as the room holds): the start of a long command is
+                // never dropped without a trace.
+                if (inDialog) cut = true
+                // With room for one line, the mark alone says it: the notice stays within its lines.
+                context.add(0, (if (room < 2) listOf(CUT) else listOf(all[p.first()], CUT) + p.takeLast(room - 2).map { all[it] }).joinToString("\n"))
+            }
             room -= p.size
         }
+        // What a notice carries is this text, read again on the phone: the cut it made is then only its mark, so a mark
+        // in the text is a cut too (a lone "…" line, or one inside the question).
+        if (paragraphs.any { p -> p.first() > rule && p.any { text[it] == "…" } } || question?.contains(" … ") == true) cut = true
         val blocks = context + listOfNotNull(question) + between
         return ScreenAsk(
             question = question,
             options = options.asReversed().map { (_, m) -> "${m.groupValues[2]}. ${m.groupValues[3]}" },
             shown = (blocks.joinToString("\n\n").ifEmpty { null }?.let { it + "\n" } ?: "") + menu.joinToString("\n") { all[it] },
+            cut = cut,
         )
     }
 
@@ -300,6 +357,18 @@ object HerdApproval {
 
     // Where a notice leaves out the middle of a long command.
     private const val CUT = "  …"
+
+    // The rule on top of a dialog: a solid line, at least RULE_MIN long. The dashed lines inside an edit's dialog
+    // (around its diff) are no top: what they close off is part of what the dialog asks.
+    private const val RULE_MIN = 3
+    private const val RULE_CHARS = "─━═"
+
+    // The first line of a dialog under its top rule: a tool's header, exactly, or the tab bar of a question.
+    private val HEADER_NAME = Regex("""Bash command|Create file|Edit file|Read file|Write file|Update file|Delete file|Fetch|Web search|Tool use|Ready to code""", RegexOption.IGNORE_CASE)
+    private val HEADER_TABS = Regex("""^[☐☒✔←].*""")
+
+    // Exactly one leading space, then a header name or the tab bar of a question.
+    private fun isHeader(line: String) = line.startsWith(" ") && !line.startsWith("  ") && line.substring(1).trimEnd().let { HEADER_NAME.matches(it) || HEADER_TABS.matches(it) }
 
     // How many paragraphs above a menu may hold its question (Codex puts its question four up, over the command).
     private const val QUESTION_PARAGRAPHS = 4

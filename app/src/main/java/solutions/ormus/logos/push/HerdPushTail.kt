@@ -80,7 +80,7 @@ class HerdPushTail internal constructor(
          * The pane's last lines worth reading, and [prompt]: [CoreNotices.fingerprint] of the whole read, not of
          * these lines. Never logged, so not in [toString] either.
          */
-        data class Text(val text: String, val prompt: Int? = null) : Read {
+        data class Text(val text: String, val prompt: Int? = null, val cut: Boolean = false) : Read {
             override fun toString() = "Text(${text.length} chars)"
         }
 
@@ -121,7 +121,7 @@ class HerdPushTail internal constructor(
                     core -> CoreNotices.screenOf(out.stdout)
                     else -> out.stdout
                 }
-                whole?.let { screen -> HerdApproval.noticeTail(screen)?.let { tail -> Read.Text(tail, CoreNotices.fingerprint(screen)) } }
+                whole?.let { screen -> HerdApproval.noticeTail(screen)?.let { tail -> Read.Text(tail, CoreNotices.fingerprint(screen), HerdApproval.ask(screen)?.cut == true) } }
             }
         }
         return text ?: Read.Missed

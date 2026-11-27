@@ -143,12 +143,15 @@ object CoreNotices {
      * The options of [ask] that a core "Needs you" offers as buttons, one each (Ormus, 2026-11-26: the options
      * 1, 2, 3, not only yes or no): a permission or a question block of a kind where the option's number picks it,
      * with a turn to hold the answer to. Free-text options are left out (they open a box, they answer nothing).
-     * Null when nothing may show: more picks than [MAX_PICKS], a multi-select, a set of questions.
+     * Null when nothing may show: more picks than [MAX_PICKS], a multi-select, a set of questions, or a notice that cut
+     * what the dialog says ([ScreenAsk.cut]); Approve and Deny stay as they are, with their own guard.
      */
     fun optionPicks(agent: HerdrAgentInfo, ask: ScreenAsk): List<String>? {
         val core = agent.core ?: return null
         if (agent.agentStatus != HerdrAgentStatus.BLOCKED || core.turn == null || agent.agent !in OPTION_KINDS) return null
         if (core.needs != NeedsYouKind.PERMISSION && core.needs != NeedsYouKind.QUESTION) return null
+        // A notice that cut what the dialog says (the start of a command, the middle of a question) has no button: it could approve what it did not show.
+        if (ask.cut) return null
         if (ask.options.any { CHECKBOX.containsMatchIn(it) } || QUESTION_SET.containsMatchIn(ask.shown) || CURSOR_ON_FREE_TEXT.containsMatchIn(ask.shown)) return null
         return ask.options.filter { pickable(it, core.needs) }.takeIf { it.size in 1..MAX_PICKS }
     }
@@ -183,7 +186,7 @@ object CoreNotices {
 
                     // Judged on the whole screen, not only on what the notice showed: a set of questions whose tab bar
                     // the notice left out, a multi-select, a cursor on free text. A number there does not just answer.
-                    QUESTION_SET.containsMatchIn(screen) || ask.options.any { CHECKBOX.containsMatchIn(it) } || CURSOR_ON_FREE_TEXT.containsMatchIn(ask.shown) -> HerdAnswerOutcome.Unproven
+                    ask.cut || QUESTION_SET.containsMatchIn(screen) || ask.options.any { CHECKBOX.containsMatchIn(it) } || CURSOR_ON_FREE_TEXT.containsMatchIn(ask.shown) -> HerdAnswerOutcome.Unproven
 
                     else -> null
                 }
@@ -211,9 +214,16 @@ object CoreNotices {
         val state = fresh?.state
         return when {
             fresh == null || state !is AgentState.NeedsYou || state.kind != NeedsYouKind.PERMISSION || fresh.kind !in PROVEN_KINDS -> HerdAnswerOutcome.NotBlocked
+
             turn == null || fresh.turn != turn -> HerdAnswerOutcome.PromptChanged
+
             prompt == null -> HerdAnswerOutcome.Unproven
+
             screen == null || fingerprint(screen) != prompt -> HerdAnswerOutcome.PromptChanged
+
+            // A screen that reads as cut gets no Approve or Deny: Approve is the key of "1. Yes".
+            HerdApproval.ask(screen)?.cut == true -> HerdAnswerOutcome.Unproven
+
             else -> null
         }
     }

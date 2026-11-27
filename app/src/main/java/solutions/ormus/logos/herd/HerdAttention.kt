@@ -61,6 +61,8 @@ class HerdAttention(
             override val session: String = HerdrCommands.DEFAULT_SESSION,
             val seq: Long? = null,
             val prompt: Int? = null,
+            /** The text of [paneTail] left out part of what the dialog says ([ScreenAsk.cut]): no button of any kind. */
+            val cut: Boolean = false,
         ) : Notice
 
         data class Finished(

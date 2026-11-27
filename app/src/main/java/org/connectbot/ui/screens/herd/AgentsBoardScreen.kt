@@ -481,6 +481,7 @@ private fun AnswerLine(outcome: HerdAnswerOutcome) {
         HerdAnswerOutcome.NotBlocked -> stringResource(R.string.board_answer_not_blocked)
         HerdAnswerOutcome.PromptChanged -> stringResource(R.string.board_answer_prompt_changed)
         HerdAnswerOutcome.Unproven -> stringResource(R.string.notification_herd_open_app)
+        HerdAnswerOutcome.AlreadyAnswered -> stringResource(R.string.notification_herd_nothing_more_sent)
         is HerdAnswerOutcome.Failed -> stringResource(R.string.board_answer_failed, outcome.reason)
     }
     Text(

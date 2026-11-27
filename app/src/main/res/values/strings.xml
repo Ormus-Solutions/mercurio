@@ -1083,6 +1083,15 @@
 	<!-- Notification title after Approve or Deny found the agent no longer waiting; %1$s is the agent, %2$s the host name -->
 	<string name="notification_herd_not_waiting">%1$s on %2$s is no longer waiting</string>
 	<string name="notification_herd_nothing_sent">Nothing was sent.</string>
+	<!-- Notification title when a second tap came for a question that an earlier tap already answered; %1$s is the agent, %2$s the host name -->
+	<string name="notification_herd_already_answered">%1$s on %2$s already got an answer</string>
+	<!-- Why Approve, Deny or an option ended with no outcome (an error): the answer may or may not have reached the agent -->
+	<string name="notification_herd_answer_unfinished">The answer did not finish. Open Mercurio to check.</string>
+	<string name="notification_herd_nothing_more_sent">Nothing more was sent.</string>
+	<!-- Notification title at the tap on Approve, Deny or an option, until the outcome is known; %1$s is the button, such as Approve or "2. Yes" -->
+	<string name="notification_herd_sending">Sending %1$s…</string>
+	<!-- Notification text under "Sending ..."; %1$s is the agent, %2$s the host name -->
+	<string name="notification_herd_sending_to">%1$s on %2$s</string>
 	<!-- Notification title when Approve or Deny could not reach the agent; %1$s is the agent, %2$s the host name -->
 	<string name="notification_herd_answer_failed">Could not answer %1$s on %2$s</string>
 	<!-- Why Approve or Deny sent nothing: the notification does not say which prompt it showed (an older one), so nothing proves a tap would answer the prompt now on screen -->

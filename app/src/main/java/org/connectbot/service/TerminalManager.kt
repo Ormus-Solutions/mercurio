@@ -37,6 +37,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.UserNotAuthenticatedException
 import com.trilead.ssh2.crypto.PublicKeyUtils
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,6 +72,7 @@ import org.connectbot.util.PreferenceConstants
 import org.connectbot.util.ProviderLoader
 import org.connectbot.util.ProviderLoaderListener
 import org.connectbot.util.PubkeyUtils
+import solutions.ormus.logos.herd.CoreAnswerOnce
 import solutions.ormus.logos.herd.CoreConnections
 import solutions.ormus.logos.herd.CoreWatchReuse
 import solutions.ormus.logos.herd.CoreWatchTarget
@@ -202,6 +204,9 @@ class TerminalManager :
     private var mediaPlayer: MediaPlayer? = null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Which core blocks a notice button answered, and a lock per terminal: one for every session of this process. */
+    internal val coreAnswers = CoreAnswerOnce.shared
 
     private var idleJob: Job? = null
 
@@ -957,6 +962,8 @@ class TerminalManager :
                 else -> UsageActions.NOTIFY_DENY
             },
         )
+        // At the tap, before anything is read: the notice loses its buttons, so a second tap has nothing to press.
+        connectionNotifier.showHerdSending(this, request, request.label ?: getString(if (request.answer == HerdAnswer.DENY) R.string.notification_herd_deny else R.string.notification_herd_approve))
         val bridge = synchronized(_bridges) { _bridges.firstOrNull { it.host.id == request.hostId && it.herd != null && !it.isDisconnected } }
         scope.launch {
             try {
@@ -973,6 +980,12 @@ class TerminalManager :
                     }
                     connectionNotifier.showHerdAnswer(this@TerminalManager, host, request.session, request.paneId, request.agentKind, outcome)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Nothing may leave the notice on "Sending": say it did not finish.
+                Timber.w(e, "Herd answer failed")
+                connectionNotifier.showHerdAnswerError(this@TerminalManager, request)
             } finally {
                 // Started only for this tap, with nothing to keep alive; also when a step above threw.
                 if (bridge == null && !isUiBound) stopNow()
@@ -986,11 +999,11 @@ class TerminalManager :
      */
     private suspend fun answerOn(herd: HerdSession, request: HerdAnswerRequest): HerdAnswerOutcome {
         request.option?.let { option ->
-            return if (request.isCore) herd.answerCoreOption(request.paneId, option, request.turn, request.menu) else HerdAnswerOutcome.Unproven
+            return if (request.isCore) herd.answerCoreOption(request.paneId, option, request.turn, request.menu, request.since) else HerdAnswerOutcome.Unproven
         }
         val answer = request.answer ?: return HerdAnswerOutcome.Unproven
         return if (request.isCore) {
-            herd.answerCore(request.paneId, answer, request.turn, request.prompt)
+            herd.answerCore(request.paneId, answer, request.turn, request.prompt, request.since)
         } else {
             herd.answerShown(request.paneId, answer.key, request.session, request.seq, request.prompt)
         }
@@ -1011,7 +1024,7 @@ class TerminalManager :
         usageTracker.log(UsageActions.NOTIFY_ANSWER_CONNECT)
         HeadlessSsh(host, SSH(host, null, this@TerminalManager).HostKeyVerifier(host)).use { ssh ->
             when (val login = ssh.login(keys)) {
-                HeadlessSsh.Login.Ok -> answerOn(HerdSession(host.nickname, ssh::exec, sendKeys = {}, scope, dispatchers.io), request)
+                HeadlessSsh.Login.Ok -> answerOn(HerdSession(host.nickname, ssh::exec, sendKeys = {}, scope, dispatchers.io, coreAnswers = coreAnswers), request)
                 HeadlessSsh.Login.HostKeyRefused -> HerdAnswerOutcome.Failed(getString(R.string.notification_herd_host_key, host.nickname))
                 HeadlessSsh.Login.KeysRefused -> HerdAnswerOutcome.Failed(getString(R.string.notification_herd_keys_refused, host.nickname))
                 is HeadlessSsh.Login.Failed -> HerdAnswerOutcome.Failed(getString(R.string.notification_herd_unreachable, host.nickname, login.message))

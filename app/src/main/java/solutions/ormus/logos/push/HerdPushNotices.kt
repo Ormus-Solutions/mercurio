@@ -30,6 +30,7 @@ import org.connectbot.di.CoroutineDispatchers
 import org.connectbot.service.ConnectionNotifier
 import org.connectbot.usage.UsageActions
 import org.connectbot.usage.UsageTracker
+import solutions.ormus.logos.herd.CoreAnswerOnce
 import solutions.ormus.logos.herd.HerdAttention
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -91,6 +92,10 @@ class HerdPushNotices internal constructor(
             }
             // The push for the block a notice already shows (the live monitor posts it too, often with its
             // question) leaves it as it is. The monitor's time is the phone's poll, after the host's.
+            // The push of the block just answered, delivered again or late while "Sending ..." or the outcome shows: it carries the
+            // host time of that block, so it is the same block. A next question has a strictly later host time and is a new one
+            // (no slack, no phone clock: consecutive tool calls may be a second apart).
+            if (notice.since?.let { CoreAnswerOnce.shared.sameBlock(CoreAnswerOnce.key(host.nickname, notice.agent.paneId), it, SAME_BLOCK_SLACK_MS) } == true) return true
             if (shownAt != null && notice.since?.let { it <= shownAt + SAME_BLOCK_SLACK_MS } == true) return true
             // A pane that blocks again while its notice shows: that notice's text is the earlier prompt's,
             // and Approve carries no prompt check, so the text goes at once. This is a new block (the check
@@ -183,7 +188,7 @@ class HerdPushNotices internal constructor(
                     synchronized(blocks) {
                         val ours = blocks[paneKey(host, notice)] == posted.generation && notifier.herdNoticeShownAt(context, host, notice) == posted.shownAt
                         if (ours) {
-                            notifier.showHerdNotification(context, host, notice.copy(paneTail = read.text, prompt = read.prompt), quiet = true)
+                            notifier.showHerdNotification(context, host, notice.copy(paneTail = read.text, prompt = read.prompt, cut = read.cut), quiet = true)
                         }
                     }
                 }

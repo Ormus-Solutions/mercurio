@@ -33,10 +33,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
+import solutions.ormus.logos.herd.CoreAnswerOnce
 import solutions.ormus.logos.herd.CoreFacts
 import solutions.ormus.logos.herd.CoreNotices
 import solutions.ormus.logos.herd.HerdAnswer
 import solutions.ormus.logos.herd.HerdAnswerOutcome
+import solutions.ormus.logos.herd.HerdApproval
 import solutions.ormus.logos.herd.HerdAttention.Notice
 import solutions.ormus.logos.herd.HerdrAgentInfo
 import solutions.ormus.logos.herd.HerdrAgentStatus
@@ -507,6 +509,44 @@ class ConnectionNotifierHerdTest {
     }
 
     @Test
+    fun coreNeedsYou_aCutScreen_hasNoButtonsOfAnyKind_notApproveEither() {
+        // The command is longer than the notice's room: Approve is the same key as "1. Yes", so it must not show either.
+        val rule = "─".repeat(40)
+        val screen = rule + "\n Bash command\n\n" + (1..14).joinToString("\n") { "   step $it of the command" } + "\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
+        val tail = HerdApproval.noticeTail(screen)!!
+        assertTrue(HerdApproval.ask(screen)!!.cut)
+
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(coreAgent(NeedsYouKind.PERMISSION), "alpha", "main", paneTail = tail, prompt = CoreNotices.fingerprint(tail), session = CoreNotices.SESSION))
+
+        assertTrue(shadowOf(manager).allNotifications.single().actions.isNullOrEmpty())
+    }
+
+    @Test
+    fun coreNeedsYou_aDialogParagraphDroppedWhole_hasNoButtons() {
+        // The room is used up exactly: the paragraph with `rm -rf` is left out, and the notice shows only the echo lines.
+        val rule = "─".repeat(40)
+        val screen = rule + "\n Bash command\n\n   rm -rf /important\n   and then\n   some more\n   of the same\n\n" +
+            (1..9).joinToString("\n") { "   echo harmless $it" } + "\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No"
+        val tail = HerdApproval.noticeTail(screen)!!
+
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(coreAgent(NeedsYouKind.PERMISSION), "alpha", "main", paneTail = tail, prompt = CoreNotices.fingerprint(tail), session = CoreNotices.SESSION))
+
+        assertTrue(shadowOf(manager).allNotifications.single().actions.isNullOrEmpty())
+    }
+
+    @Test
+    fun coreNeedsYou_aNoticeThatCarriesTheCut_hasNoButtons_thoughItsTextHasNoMark() {
+        val text = "Do you want to proceed?\n❯ 1. Yes\n  2. No"
+
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(coreAgent(NeedsYouKind.PERMISSION), "alpha", "main", paneTail = text, prompt = CoreNotices.fingerprint(text), session = CoreNotices.SESSION, cut = true))
+
+        assertTrue(shadowOf(manager).allNotifications.single().actions.isNullOrEmpty())
+        // The same text without the cut keeps its buttons.
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(coreAgent(NeedsYouKind.PERMISSION), "alpha", "main", paneTail = text, prompt = CoreNotices.fingerprint(text), session = CoreNotices.SESSION))
+        assertTrue(shadowOf(manager).allNotifications.single().actions.isNotEmpty())
+    }
+
+    @Test
     fun coreNeedsYou_question_hasNoActions() {
         val core = HerdrAgentInfo(paneId = "t1", agent = "claude-code", agentStatus = HerdrAgentStatus.BLOCKED, core = CoreFacts(NeedsYouKind.QUESTION, turn = 4))
         ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(core, "alpha · ONE", "main", session = CoreNotices.SESSION))
@@ -558,6 +598,127 @@ class ConnectionNotifierHerdTest {
         val posted = shadowOf(manager).allNotifications.single()
         assertEquals("Could not answer claude on Sun", posted.extras.getCharSequence("android.title").toString())
         assertEquals("Open Mercurio to answer.", posted.extras.getCharSequence("android.text").toString())
+    }
+
+    @Test
+    fun aTapOnAnAnswerButton_replacesTheNeedsYouAtOnce_silently_withoutButtons() {
+        val notifier = ConnectionNotifier()
+        notifier.showHerdNotification(service, host, Notice.NeedsYou(agent, "~Demo", "1", seq = 1, prompt = 5))
+        val before = shadowOf(manager).allNotifications.single()
+        assertEquals(2, before.actions.size)
+        val request = HerdAnswerRequest.from(shadowOf(before.actions[0].actionIntent).savedIntent)!!
+
+        notifier.showHerdSending(service, request, "Approve")
+
+        val posted = shadowOf(manager).allNotifications.single()
+        assertEquals("Sending Approve…", posted.extras.getCharSequence("android.title").toString())
+        assertTrue("no button left to press twice", posted.actions.isNullOrEmpty())
+        assertTrue("no second sound", posted.flags and android.app.Notification.FLAG_ONLY_ALERT_ONCE != 0)
+    }
+
+    @Test
+    fun anOptionButtonCarriesItsLabel_forTheSendingNotice() {
+        val core = HerdrAgentInfo(paneId = "t1", agent = "claude-code", agentStatus = HerdrAgentStatus.BLOCKED, core = CoreFacts(NeedsYouKind.PERMISSION, turn = 4))
+        val screen = "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, just this once\n  3. No, tell Claude why"
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(core, "alpha · ONE", "main", session = CoreNotices.SESSION, paneTail = HerdApproval.noticeTail(screen)))
+
+        val button = shadowOf(manager).allNotifications.single().actions[1]
+        val request = HerdAnswerRequest.from(shadowOf(button.actionIntent).savedIntent)!!
+        assertEquals("2", request.option)
+        assertEquals("2. Yes, just this once", request.label)
+    }
+
+    @Test
+    fun aNewNeedsYouForTheTerminal_endsTheAnsweredMemory_soItsOwnButtonAnswers() = kotlinx.coroutines.runBlocking {
+        // An answer, then the same question again (a retry) within the memory's 20 s: its notice's button must send.
+        val menu = "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, just this once\n  3. No"
+        val ran = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val runner = { command: String ->
+            ran += command
+            if ("hc get" in command) {
+                org.connectbot.transport.CommandOutput(
+                    """{"address":"t1","state":"live","status":{"app":"claude-code","state":"blocked","kind":"permission"},"turn":4,"screen":${kotlinx.serialization.json.JsonPrimitive(menu)}}""",
+                    "",
+                    0,
+                )
+            } else {
+                org.connectbot.transport.CommandOutput("", "", 0)
+            }
+        }
+        val answers = CoreAnswerOnce.shared
+        answers.forget(CoreAnswerOnce.key(host.nickname, "t1"))
+        val session = solutions.ormus.logos.herd.HerdSession(host.nickname, runner, {}, kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined), kotlinx.coroutines.Dispatchers.Unconfined, coreEnabled = { true }, coreAnswers = answers)
+        val mark = HerdApproval.noticeTail(menu)!!.hashCode()
+        assertEquals(HerdAnswerOutcome.Sent, session.answerCoreOption("t1", "2", turn = 4, mark = mark))
+        assertEquals(HerdAnswerOutcome.AlreadyAnswered, session.answerCoreOption("t1", "2", turn = 4, mark = mark))
+
+        val core = HerdrAgentInfo(paneId = "t1", agent = "claude-code", agentStatus = HerdrAgentStatus.BLOCKED, core = CoreFacts(NeedsYouKind.PERMISSION, turn = 4))
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(core, "alpha", "main", paneTail = menu, session = CoreNotices.SESSION))
+
+        assertEquals(HerdAnswerOutcome.Sent, session.answerCoreOption("t1", "2", turn = 4, mark = mark))
+        assertEquals(2, ran.count { "hc keys" in it })
+    }
+
+    @Test
+    fun aSendingNoticeOfAnOlderBuild_isReplacedByTheOutcome_underTheOneTag() {
+        val notifier = ConnectionNotifier()
+        // The notice of a build before the tag was carried: its "Sending" goes out under that build's tag.
+        val request = HerdAnswerRequest(hostId = host.id, paneId = "w1:p1", session = "default", agentKind = "claude", answer = HerdAnswer.APPROVE, turn = null, prompt = 5, seq = null, tag = null, hostName = "Sun")
+        notifier.showHerdSending(service, request, "Approve")
+        assertEquals(1, shadowOf(manager).allNotifications.size)
+
+        notifier.showHerdAnswer(service, host, "default", "w1:p1", "claude", HerdAnswerOutcome.Failed("pane w1:p1 not found"))
+
+        val posted = shadowOf(manager).allNotifications.single()
+        assertEquals("pane w1:p1 not found", posted.extras.getCharSequence("android.text").toString())
+    }
+
+    @Test
+    fun aSendingNotice_expires_andOpensTheApp() {
+        val request = HerdAnswerRequest(hostId = host.id, paneId = "w1:p1", session = "default", agentKind = "claude", answer = HerdAnswer.APPROVE, turn = null, prompt = 5, seq = null, tag = "herd:x:w1:p1", hostName = "Sun")
+        ConnectionNotifier().showHerdSending(service, request, "Approve")
+
+        val posted = shadowOf(manager).allNotifications.single()
+        assertTrue("it times out if no outcome comes", posted.timeoutAfter > 0)
+        assertEquals("w1:p1", shadowOf(posted.contentIntent).savedIntent.getStringExtra(MainActivity.EXTRA_HERD_PANE))
+    }
+
+    @Test
+    fun anAnswerThatEndedInAnError_replacesTheSendingNotice() {
+        val request = HerdAnswerRequest(hostId = host.id, paneId = "w1:p1", session = "default", agentKind = "claude", answer = HerdAnswer.APPROVE, turn = null, prompt = 5, seq = null, tag = "herd:x:w1:p1", hostName = "Sun")
+        val notifier = ConnectionNotifier()
+        notifier.showHerdSending(service, request, "Approve")
+
+        notifier.showHerdAnswerError(service, request)
+
+        val posted = shadowOf(manager).allNotifications.single()
+        assertEquals("Could not answer claude on Sun", posted.extras.getCharSequence("android.title").toString())
+        assertEquals("The answer did not finish. Open Mercurio to check.", posted.extras.getCharSequence("android.text").toString())
+    }
+
+    @Test
+    fun anAnswerButtonCarriesTheBlockTimeOfItsNotice() {
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(agent, "~Demo", "1", seq = 1, prompt = 5, since = 123_000L))
+        val buttons = shadowOf(manager).allNotifications.single().actions
+        buttons.forEach { assertEquals(123_000L, HerdAnswerRequest.from(shadowOf(it.actionIntent).savedIntent)!!.since) }
+    }
+
+    @Test
+    fun aButtonOfANoticeWithNoBlockTime_carriesNone() {
+        ConnectionNotifier().showHerdNotification(service, host, Notice.NeedsYou(agent, "~Demo", "1", seq = 1, prompt = 5))
+        assertEquals(null, HerdAnswerRequest.from(shadowOf(shadowOf(manager).allNotifications.single().actions[0].actionIntent).savedIntent)!!.since)
+    }
+
+    @Test
+    fun aSecondPress_saysTheQuestionWasAnswered_andNothingMoreWasSent() {
+        val notifier = ConnectionNotifier()
+        notifier.showHerdNotification(service, host, Notice.NeedsYou(agent, "~Demo", "1", seq = 1, prompt = 5))
+        notifier.showHerdAnswer(service, host, "default", "w1:p1", "claude", HerdAnswerOutcome.AlreadyAnswered)
+
+        val posted = shadowOf(manager).allNotifications.single()
+        assertEquals("claude on Sun already got an answer", posted.extras.getCharSequence("android.title").toString())
+        assertEquals("Nothing more was sent.", posted.extras.getCharSequence("android.text").toString())
+        assertTrue(posted.actions.isNullOrEmpty())
     }
 
     @Test

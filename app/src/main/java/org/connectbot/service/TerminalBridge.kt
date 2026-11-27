@@ -1183,6 +1183,7 @@ class TerminalBridge {
         isOnScreen = { manager.isOnScreen(this) },
         onNotices = { manager.onHerdNotices(this, it) },
         coreEnabled = { HomeStart.coreOn(manager.prefs) },
+        coreAnswers = manager.coreAnswers,
         // Through the emulator: libvterm sends ESC O A rather than ESC [ A while the host has
         // DECCKM on. Its output is posted, so it lands after anything injected before it.
         sendKey = { terminalEmulator.dispatchKey(0, it.vtermKey) },

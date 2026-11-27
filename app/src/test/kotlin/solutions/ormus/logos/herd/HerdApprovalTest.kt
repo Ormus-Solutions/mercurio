@@ -472,7 +472,11 @@ class HerdApprovalTest {
         assertEquals(listOf("1. Files", "2. Database", "3. Memory", "4. Redis", "5. Type something.", "6. Chat about this"), ask.options)
         assertTrue(ask.shown.contains("One folder, easy to clear"))
         assertFalse(ask.shown.contains("Enter to select"))
-        assertFalse(ask.shown.contains("output line"))
+        // The agent's output above it is cut, and says so: its first line and the mark, never thirty lines.
+        // With one line of room only the mark stays, so the notice holds its TAIL_LINES.
+        assertEquals(ask.shown, 0, ask.shown.lines().count { "output line" in it })
+        assertTrue(ask.shown, ask.shown.lines().any { it.trim() == "…" })
+        assertTrue(ask.cut)
         assertTrue(ask.shown.lines().count { it.isNotBlank() } <= HerdApproval.TAIL_LINES)
         assertSameAsk(ask)
     }
@@ -523,7 +527,10 @@ class HerdApprovalTest {
         assertEquals((1..9).map { "$it. Option $it" }, ask.options)
         assertEquals("Pick one?", ask.question)
         assertTrue(ask.shown.lines().count { it.isNotBlank() } <= HerdApproval.TAIL_LINES)
-        assertFalse(ask.shown.contains("line a"))
+        // What did not fit is cut with its first line and a mark, not dropped without a trace.
+        assertFalse(ask.shown.contains("line c"))
+        assertTrue(ask.shown, ask.shown.contains("line a") && ask.shown.contains(" …"))
+        assertTrue(ask.cut)
     }
 
     @Test

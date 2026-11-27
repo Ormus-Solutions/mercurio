@@ -72,6 +72,11 @@ class HerdPushNoticesTest {
     private fun notices(tail: HerdPushTail = this.tail) = HerdPushNotices(hosts, ConnectionNotifier(), usage, tail, scope) { clock }
     private val notices = notices()
 
+    @org.junit.Before
+    fun clearTheAnsweredMemory() {
+        solutions.ormus.logos.herd.CoreAnswerOnce.shared.forget(solutions.ormus.logos.herd.CoreAnswerOnce.key(sun.nickname, "w1:p3"))
+    }
+
     private fun alert(host: String = "Sun", pane: String = "w1:p3", ts: Long = 1) = """{"v":1,"event":"pane.agent_status_changed","state":"blocked","host":"$host","session":"default",""" +
         """"pane_id":"$pane","agent":"claude","workspace_id":"w1","workspace":"mercurio","tab_id":"w1:t2","tab":"build","ts":$ts}"""
 
@@ -408,6 +413,64 @@ class HerdPushNoticesTest {
         assertEquals("mercurio / build", bigText())
         answer.complete(HerdPushTail.Read.Text("Run rm -rf build?"))
         assertEquals("mercurio / build\n\nRun rm -rf build?", bigText())
+    }
+
+    class HostService : android.app.Service() {
+        override fun onBind(intent: android.content.Intent?): android.os.IBinder? = null
+    }
+
+    @Test
+    fun aSameQuestionPushAfterAPress_isANewBlock_andEndsTheAnsweredMemory() = runTest {
+        // A press replaced the Needs you with "Sending ..." and then an outcome: neither is a Needs you, so a push for the
+        // same question in the same turn is a new block. It must post, and its button must not meet "already answered".
+        val key = solutions.ormus.logos.herd.CoreAnswerOnce.key(sun.nickname, "w1:p3")
+        val answers = solutions.ormus.logos.herd.CoreAnswerOnce.shared
+        notices.post(context, alert().toByteArray())
+        val service = org.robolectric.Robolectric.buildService(HostService::class.java).create().get()
+        val tag = manager.activeNotifications.single().tag
+        val request = HerdAnswerRequest(hostId = 7, paneId = "w1:p3", session = "default", agentKind = "claude", answer = solutions.ormus.logos.herd.HerdAnswer.APPROVE, turn = null, prompt = 5, seq = null, tag = tag, hostName = "Sun")
+        ConnectionNotifier().showHerdSending(service, request, "Approve")
+        val pressed = System.currentTimeMillis()
+        answers.remember(key, 4, 99, now = pressed)
+
+        // The same question asked again: its block began after the press (a later ts), so it is a new block.
+        assertTrue(notices.post(context, alert(ts = pressed / 1000 + 60).toByteArray()))
+
+        assertFalse("the memory of the answered block went on", answers.answered(key, 4, 99, now = pressed))
+        assertEquals("a Needs you is showing again", "claude needs you on Sun", manager.activeNotifications.single().notification.extras.getCharSequence("android.title").toString())
+    }
+
+    // A block raised by the push of ts 100 (host seconds), pressed, with "Sending ..." showing; then another push arrives.
+    private suspend fun afterAPressOnTheBlockOfTs100(next: Long): CharSequence? {
+        val key = solutions.ormus.logos.herd.CoreAnswerOnce.key(sun.nickname, "w1:p3")
+        // A restart of the process: nothing is kept in memory from the notice's posting.
+        solutions.ormus.logos.herd.CoreAnswerOnce.shared.forget(key)
+        val service = org.robolectric.Robolectric.buildService(HostService::class.java).create().get()
+        assertTrue(notices.post(context, alert(ts = 100).toByteArray()))
+        val request = HerdAnswerRequest(hostId = 7, paneId = "w1:p3", session = "default", agentKind = "claude", answer = solutions.ormus.logos.herd.HerdAnswer.APPROVE, turn = null, prompt = 5, seq = null, tag = manager.activeNotifications.single().tag, hostName = "Sun")
+        ConnectionNotifier().showHerdSending(service, request, "Approve")
+        // A press carries the pressed notice's own block time (its button's intent), not a side map of this process.
+        solutions.ormus.logos.herd.CoreAnswerOnce.shared.remember(key, 4, 99, now = System.currentTimeMillis(), since = 100_000L)
+        assertTrue(notices.post(context, alert(ts = next).toByteArray()))
+        return manager.activeNotifications.single().notification.extras.getCharSequence("android.title")
+    }
+
+    @Test
+    fun aDuplicateOfThePressedBlock_sameTs_postsNothing_andKeepsTheMemory() = runTest {
+        assertEquals("Sending Approve…", afterAPressOnTheBlockOfTs100(100)?.toString())
+        assertTrue(solutions.ormus.logos.herd.CoreAnswerOnce.shared.answered(solutions.ormus.logos.herd.CoreAnswerOnce.key(sun.nickname, "w1:p3"), 4, 99, System.currentTimeMillis()))
+    }
+
+    @Test
+    fun aNextBlockOneSecondAfterThePressedOne_posts_andEndsTheMemory() = runTest {
+        // Consecutive tool calls: the next block's host ts is a second later. It is a new question and must sound.
+        assertEquals("claude needs you on Sun", afterAPressOnTheBlockOfTs100(101)?.toString())
+        assertFalse(solutions.ormus.logos.herd.CoreAnswerOnce.shared.answered(solutions.ormus.logos.herd.CoreAnswerOnce.key(sun.nickname, "w1:p3"), 4, 99, System.currentTimeMillis()))
+    }
+
+    @Test
+    fun aLaterBlock_posts() = runTest {
+        assertEquals("claude needs you on Sun", afterAPressOnTheBlockOfTs100(160)?.toString())
     }
 
     @Test

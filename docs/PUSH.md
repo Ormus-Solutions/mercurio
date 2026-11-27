@@ -57,6 +57,12 @@ and the answer reads the host again and is refused (nothing sent) when the mark 
   pane's end lands (see above), the notice is posted again with Approve and Deny, held to the prompt
   hash. A push whose read missed, or whose pane shows no permission prompt, keeps no buttons and
   still opens the app.
+- A notice leaves out what does not fit its room and says where. The start of a long command above the
+  question keeps its first line, a mark ("..."), and its end; a long question keeps its start and its end
+  with the same mark. A notice that cut what the dialog says gets no button of any kind (no option button, no Approve
+  or Deny: Approve is the key of "1. Yes"), since a button could approve what the notice did not show. The
+  dialog starts at the topmost solid rule that has a header under it ("Bash command", "Create file", a
+  question's tab bar, the header line exactly); agent output above it may drop out without that effect, and so may the header line itself. A dialog paragraph left out whole leaves a mark. The notice also carries the cut (a field beside the prompt hash, also in a push's read), and Approve and Deny are refused when the screen read at the tap reads as cut.
 - A herdr-core notice carries the agent's turn and the prompt hash; the answer is refused when either
   changed. With no prompt hash it offers no buttons.
 - A herdr-core notice whose screen ends on a menu of a Claude agent (a permission or a question) gets one
@@ -72,6 +78,10 @@ and the answer reads the host again and is refused (nothing sent) when the mark 
   path, where the number was measured) and is held to the agent's turn and to the hash of the notice's
   text: the answer reads the terminal again, makes the same text from its screen, and sends nothing when
   either differs or the number is no longer an option.
+- A tap on a button replaces the notice at once, silently, with "Sending <button>..." and no buttons. A herdr-core
+  terminal gets one answer per block (its turn and what its screen shows): the read, the check and the key run under
+  one lock per terminal, and a second press of an answered block sends nothing and says "already got an answer".
+  The memory ends when a press finds the terminal no longer blocked on it, and 20 s after the answer at the latest.
 - A notice raised by a build before these marks existed carries none. Its answer sends nothing and says
   "Open Mercurio to answer."
 - The Inbox chat's Approve and Deny are held to the `state_change_seq` the chat last read for that

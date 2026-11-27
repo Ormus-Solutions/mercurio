@@ -27,9 +27,11 @@ The seals of one kintsugi pass, by pull request number. The entries below are up
 - The Inbox and Spaces log in in the background only to Herdr machines (a saved host that starts Herdr at login, or a machine where a console found Herdr), not to every saved host (#305)
 
 ### Fixed
+- Notices: a tap on Approve, Deny or an option of a herdr-core Needs you replaces the notice at once with "Sending ..." and no buttons, and a second press of the same question sends no second key (one lock per terminal around read, check and key; the second press says it was already answered)
 - Inbox and Spaces: the gear on the top bar opens the settings panel (the theme, the Inbox and herdr-core switches, and an All settings row), as the console's gear does (it opened the full Settings, and the theme was not at hand)
 - Console: the Needs you key shows a two-digit count whole at 420 dpi on a 411 dp phone (its side padding is gone; the label was 3 px too wide)
 - Inbox: while a console to a machine is open, show the Herd session's fresh herdr-core agents read instead of polling the host a second time (#303)
+- Notices: a Needs you marks every cut (the start of a long command above the question keeps its first line and a mark, as the middle of a command already did) and offers no button of any kind (no Approve or Deny either) when it cut what the dialog says, so a button cannot approve a command whose start the notice hid
 - Inbox: a console that is still connecting, or that runs nothing, no longer shuts out the Inbox's own login: the Inbox showed only "could not reach the host" until that console was signed in
 - Spaces: a console that is still connecting, or that has dropped, no longer shuts out the Spaces list's own login: the machine showed only "could not reach the host" until that console was signed in
 - Herdr terminal: a one-finger drag up or down always scrolls; the fast flick that switched workspace is gone (two fingers up or down still switch it), and the swipe hint names the two-finger moves

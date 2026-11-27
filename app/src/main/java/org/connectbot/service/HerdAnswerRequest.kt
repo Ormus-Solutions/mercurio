@@ -44,6 +44,10 @@ data class HerdAnswerRequest(
     val hostName: String?,
     val option: String? = null,
     val menu: Int? = null,
+    /** The option as the button showed it ("2. Yes, ..."), for the "Sending" notice. */
+    val label: String? = null,
+    /** The host time the notice's block began, when its notice knew it: what an answer remembers of its block. */
+    val since: Long? = null,
 ) {
     val isCore: Boolean get() = CoreNotices.isCore(session)
 
@@ -70,9 +74,13 @@ data class HerdAnswerRequest(
                 hostName = intent.getStringExtra(ConnectionNotifier.EXTRA_HERD_HOST_NAME),
                 option = option,
                 menu = if (intent.hasExtra(ConnectionNotifier.EXTRA_HERD_MENU)) intent.getIntExtra(ConnectionNotifier.EXTRA_HERD_MENU, 0) else null,
+                label = intent.getStringExtra(ConnectionNotifier.EXTRA_HERD_LABEL)?.take(MAX_LABEL),
+                since = if (intent.hasExtra(ConnectionNotifier.EXTRA_HERD_SINCE)) intent.getLongExtra(ConnectionNotifier.EXTRA_HERD_SINCE, 0L) else null,
             )
         }
 
         private val OPTION = Regex("[1-9]")
+
+        private const val MAX_LABEL = 80
     }
 }

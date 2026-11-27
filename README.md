@@ -238,7 +238,10 @@ management come from ConnectBot. Mercurio is maintained by
   logs in with the host's saved key, sends the answer and logs out. The buttons
   show only for a yes-or-no prompt that Mercurio read from the agent's pane, and
   an answer goes only to that prompt: if the agent has moved on, nothing is sent
-  and the notification says "Nothing was sent." A notification from an older
+  and the notification says "Nothing was sent." A tap replaces the notification
+  at once with "Sending ..." and no buttons, and a herdr-core question gets one
+  answer: a second press of it sends nothing and says it was already answered.
+  A notification from an older
   build carries no mark of its prompt, so its answer sends nothing and says
   "Open Mercurio to answer." A notification raised by a push gets its buttons
   when its pane read comes in. Other agents get the
