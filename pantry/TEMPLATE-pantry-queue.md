@@ -2,7 +2,7 @@
 
 ## How this fills
 
-Pantry queue comes from competitor map + X mine. **If** Linear is connected, Linear → Menu is separate (see [HOWTO-USE](../docs/HOWTO-USE.md)); do not route Linear items through this TEMPLATE.
+Pantry queue comes from competitor map + X mine. **If** Linear is connected, Linear → Menu is separate; do not route Linear items through this TEMPLATE.
 
 1. Read latest competitor map + X mine only (not open GitHub issues alone).
 2. Propose 5–8 Goal atoms that answer praise/complaint themes.
