@@ -14,3 +14,4 @@ The second row of a kind must name a check. The stack's `garden.py --repeats-onl
 | 2026-10-12 | doc-drift | docs/INTENT.md names tmux as the agent substrate where DNA P1 and P2 say Herdr | none |
 | 2026-11-30 | dead-resource | the string array `list_portforward_source_addresses` in arrays.xml that nothing references | none |
 | 2026-12-07 | dead-link | the pantry queue template links to `docs/HOWTO-USE.md`, which is not in the repo | none |
+| 2026-12-14 | template-drift | the competitor map template lists another project's capability rows, none of which either dated map uses | none |

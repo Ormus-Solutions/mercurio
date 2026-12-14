@@ -1,10 +1,10 @@
 # Garden: Mercurio
 
-As of 2026-12-07.
+As of 2026-12-14.
 
 ## Plot
 
-- Copy: repo clone at 381c379d (.)
+- Copy: repo clone at b9e86b33 (.)
 - Planted: 0 skills (0 principles), 0 commands, 0 guide pages
 
 ## Beds
@@ -22,13 +22,13 @@ As of 2026-12-07.
 ## Weeds
 
 - No gardener PR open
-- Weed pulls in history: 59 (last: 381c379d 2026-12-06 chore(garden): garden report 2026-12-06 (#375))
+- Weed pulls in history: 67 (last: b9e86b33 2026-12-13 chore(garden): garden report 2026-12-13 (#383))
 - Checks planted: 152 commits touched scripts/check.sh or .github/workflows (last: 4272bb6a 2026-10-04 chore(ci): remove hosted CI; the local gate is the gate (#64))
-- Weed kinds in WEEDS.md: 5, 3 with a check
+- Weed kinds in WEEDS.md: 6, 3 with a check
 
 ## Soil
 
-- This clone: 381c379, current
+- This clone: b9e86b3, current
 
 ## Water
 
